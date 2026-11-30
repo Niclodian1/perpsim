@@ -147,6 +147,7 @@
       let done = false;
       let err451 = null;
       let lastErr = null;
+      const hostFailures = [];
       const controllers = [];
       const timers = [];
 
@@ -156,6 +157,11 @@
         for (const c of controllers) {
           try { c.abort(); } catch {}
         }
+      };
+
+      const attachDetail = err => {
+        if (err && hostFailures.length) err.detail = hostFailures.join(' / ');
+        return err;
       };
 
       const launchNext = () => {
@@ -181,11 +187,14 @@
             if (done) return;
             settled++;
             lastErr = err;
+            const hostName = host.replace(/^https?:\/\//, '');
+            const tag = err?.status ? String(err.status) : (err?.code === 'TIMEOUT' ? '超时' : '连接失败');
+            hostFailures.push(`${hostName}(${tag})`);
             if (err?.code === 'GEO_BLOCKED_451') err451 = err;
             if (err?.code === 'RATE_LIMIT') {
               done = true;
               cleanup();
-              reject(err);
+              reject(attachDetail(err));
               return;
             }
             // 快速失败时立刻切下一个镜像，不等对冲定时器
@@ -196,7 +205,7 @@
             if (settled >= order.length) {
               done = true;
               cleanup();
-              reject(err451 || lastErr);
+              reject(attachDetail(err451 || lastErr));
             }
           });
 
@@ -632,7 +641,34 @@
     })));
   }
 
-  // ---- 统一 REST 调用 ----
+  // 弱网大包超时时的轻量单合约兜底热门池（20 加密 + 20 美股/大宗，每条仅 ~350 字节）
+  const TOP_FALLBACK_COINS = [
+    'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'BNB', 'SUI', 'AVAX', 'LINK', 'ADA',
+    'LTC', 'UNI', 'AAVE', 'PEPE', 'WLD', 'OP', 'ARB', 'TRX', 'TON', 'NEAR',
+    'NVDA', 'TSLA', 'AAPL', 'MSFT', 'AMZN', 'META', 'GOOGL', 'QQQ', 'SPY', 'SOXL',
+    'AMD', 'MSTR', 'COIN', 'PLTR', 'MU', 'INTC', 'AVGO', 'NFLX', 'XAU', 'XAG',
+  ];
+
+  async function fetchOkxTopFallbackTickers(opts = {}) {
+    const out = [];
+    const queue = TOP_FALLBACK_COINS.map(c => `${c}-USDT-SWAP`);
+    const workers = Array.from({ length: 6 }, async () => {
+      while (queue.length) {
+        const instId = queue.shift();
+        try {
+          const raw = await requestExchangeJson('okx', `/api/v5/market/ticker?instId=${encodeURIComponent(instId)}`, {
+            ...opts,
+            timeoutMs: 6000,
+          });
+          if (Array.isArray(raw?.data) && raw.data[0]) out.push(raw.data[0]);
+        } catch {}
+      }
+    });
+    await Promise.all(workers);
+    return { code: '0', data: out };
+  }
+
+  // ---- 统一 REST 调用（行情主包优先独占带宽，元数据与资金费延后无阻塞水合） ----
   async function fetchMarkets(exchange, opts = {}) {
     if (exchange === 'hyperliquid') {
       const [mainRaw, xyzRaw] = await Promise.all([
@@ -655,19 +691,68 @@
       return merged.sort((a, b) => b.vol24hUsd - a.vol24hUsd);
     }
     if (exchange === 'okx') {
-      const instPromise = startMetaHydration('okx', opts);
-      const raw = await requestExchangeJson('okx', '/api/v5/market/tickers?instType=SWAP', opts);
-      const instMap = metaCache.okx || await waitWithGrace(instPromise, opts.metaWaitMs ?? 1200);
+      let raw;
+      try {
+        // 先单独拉取轻量行情包（gzip ~28KB），绝不与 600KB instruments 抢占移动端带宽
+        raw = await requestExchangeJson('okx', '/api/v5/market/tickers?instType=SWAP', opts);
+      } catch (err) {
+        if (err?.code === 'TIMEOUT') {
+          const fb = await fetchOkxTopFallbackTickers(opts);
+          if (fb.data.length > 0) raw = fb;
+          else throw err;
+        } else {
+          throw err;
+        }
+      }
+      // 仅在行情返回后才后台水合 instruments，并用极短宽限窗兼顾快网/缓存/单测
+      const instMap = loadPersistedMeta('okx')
+        || await waitWithGrace(startMetaHydration('okx', opts), opts.metaWaitMs ?? 150);
       return normalizeOkxMarkets(raw, instMap);
     }
     if (exchange === 'binance') {
+      let tk;
+      try {
+        // 先单独拉取 24h 行情包（gzip ~45KB），绝不与 1.2MB exchangeInfo 抢占带宽
+        tk = await requestExchangeJson('binance', '/fapi/v1/ticker/24hr', opts);
+      } catch (err) {
+        if (err?.code !== 'GEO_BLOCKED_451' && err?.code !== 'RATE_LIMIT') {
+          // 大包超时/失败时自动降级到 51KB 的轻量价格接口 /fapi/v1/ticker/price
+          try {
+            const pxRows = await requestExchangeJson('binance', '/fapi/v1/ticker/price', { ...opts, timeoutMs: 10000 });
+            if (Array.isArray(pxRows) && pxRows.length > 0) {
+              tk = pxRows.map(r => ({
+                symbol: r.symbol,
+                lastPrice: r.price,
+                priceChangePercent: '0',
+                quoteVolume: TOP_FALLBACK_COINS.includes(String(r.symbol || '').replace(/USDT$/i, '').toUpperCase()) ? '100000000' : '1000000',
+              }));
+            } else {
+              throw err;
+            }
+          } catch {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
+
+      const graceMs = opts.metaWaitMs ?? 150;
       const infoPromise = startMetaHydration('binance', opts);
-      const [tk, pm] = await Promise.all([
-        requestExchangeJson('binance', '/fapi/v1/ticker/24hr', opts),
-        requestExchangeJson('binance', '/fapi/v1/premiumIndex', opts).catch(() => []),
+      const pmPromise = requestExchangeJson('binance', '/fapi/v1/premiumIndex', { ...opts, timeoutMs: 12000 })
+        .then(pmRaw => {
+          if (Array.isArray(pmRaw) && pmRaw.length && typeof opts.onFundingHydrated === 'function') {
+            try { opts.onFundingHydrated('binance', pmRaw); } catch {}
+          }
+          return pmRaw;
+        })
+        .catch(() => []);
+
+      const [infoMap, pm] = await Promise.all([
+        loadPersistedMeta('binance') ? Promise.resolve(metaCache.binance) : waitWithGrace(infoPromise, graceMs),
+        waitWithGrace(pmPromise, graceMs),
       ]);
-      const infoMap = metaCache.binance || await waitWithGrace(infoPromise, opts.metaWaitMs ?? 1200);
-      return normalizeBinanceMarkets(tk, pm, infoMap);
+      return normalizeBinanceMarkets(tk, Array.isArray(pm) ? pm : [], infoMap);
     }
     return [];
   }

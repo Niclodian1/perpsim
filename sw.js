@@ -1,6 +1,6 @@
 // apps/perpsim-mobile/sw.js
 // 永续模拟 PWA Service Worker：按注册 scope 隔离缓存、原子版本壳升级、绝对放行所有交易所与代理请求
-const BUILD_REV = '20261130-7';
+const BUILD_REV = '20261130-8';
 const CACHE_PREFIX = 'perpsim-shell:';
 const SHELL_ASSETS = [
   './',
@@ -84,20 +84,41 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
     const url = new URL(req.url);
     const isNav = req.mode === 'navigate' || url.pathname.endsWith('.html') || url.pathname.endsWith('/');
 
-    // 对本版本原子预缓存的静态壳实行 cache-first，保证同一 SW 生命周期内 HTML 与 JS/CSS 版本严格一致
+    // 在线优先（2.5s 超时回退本地预缓存壳）：兼顾单次刷新即刻拿新版与断网离线可用
     event.respondWith((async () => {
       const cache = await caches.open(cacheNameForScope(scopePath));
-      const exactHit = await cache.match(req.url);
-      if (exactHit) return exactHit;
+      const fetchFresh = () => new Promise((resolve, reject) => {
+        const tm = setTimeout(() => reject(new Error('net timeout')), 2500);
+        fetch(req, { cache: 'no-cache' })
+          .then(res => {
+            clearTimeout(tm);
+            if (res && res.ok) {
+              cache.put(req.url, res.clone()).catch(() => {});
+              resolve(res);
+            } else {
+              reject(new Error('bad status'));
+            }
+          })
+          .catch(err => {
+            clearTimeout(tm);
+            reject(err);
+          });
+      });
 
-      if (isNav) {
-        const indexUrl = new URL('./index.html', self.registration.scope).href;
-        const shellHit = await cache.match(indexUrl);
-        if (shellHit) return shellHit;
+      try {
+        return await fetchFresh();
+      } catch {
+        const exactHit = await cache.match(req.url);
+        if (exactHit) return exactHit;
+
+        if (isNav) {
+          const indexUrl = new URL('./index.html', self.registration.scope).href;
+          const shellHit = await cache.match(indexUrl);
+          if (shellHit) return shellHit;
+        }
+
+        return fetch(req);
       }
-
-      const net = await fetch(req);
-      return net;
     })());
   });
 }

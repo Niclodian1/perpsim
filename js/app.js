@@ -9,7 +9,8 @@
   const ChartMod = window.PerpChart;
   const M = window.PerpMotion;
 
-  const APP_BUILD_REV = '20261130-7';
+  const APP_BUILD_REV = '20261130-8';
+  const MARKET_PAGE_SIZE = 20;
   const TAB_ORDER = ['markets', 'trade', 'positions', 'review'];
   const SUBTAB_ORDER = ['stats', 'trades', 'funding', 'settings'];
 
@@ -71,6 +72,9 @@
   let marketExchangeTab = 'hyperliquid';
   let marketCategory = 'all'; // 'all' | 'crypto' | 'stock' | 'commodity'
   let marketFavOnly = false;
+  let marketVisibleLimit = MARKET_PAGE_SIZE;
+  let marketFilteredItems = [];
+  let marketLoadObserver = null;
   let activeSheet = null;
   let sheetPosId = null;
   let sheetSessionSeq = 0;
@@ -369,7 +373,7 @@
     state = { ...state, watchlist: list.slice(0, 60), updatedAt: Date.now() };
     Persist.saveState(state);
     if (starEl && !wasWatched) M.popEl(starEl, 1.3);
-    renderMarketList();
+    renderMarketList(false);
     syncSubscriptions();
 
     if (wasWatched) {
@@ -383,7 +387,7 @@
               const next = [{ exchange, symbol: sym }, ...(state.watchlist || [])].slice(0, 60);
               state = { ...state, watchlist: next, updatedAt: Date.now() };
               Persist.saveState(state);
-              renderMarketList();
+              renderMarketList(false);
               syncSubscriptions();
             }
           },
@@ -600,7 +604,36 @@
         onMetaHydrated: ex => {
           if (!marketCatalog[ex]?.length || typeof Hub.applyCachedMeta !== 'function') return;
           marketCatalog[ex] = Hub.applyCachedMeta(ex, marketCatalog[ex]);
-          if (ui.tab === 'markets' && marketExchangeTab === ex) renderMarketList();
+          if (ui.tab === 'markets' && marketExchangeTab === ex) renderMarketList(false);
+        },
+        onFundingHydrated: (ex, pmRows) => {
+          if (!Array.isArray(pmRows) || !pmRows.length) return;
+          const pMap = new Map();
+          for (const p of pmRows) if (p?.symbol) pMap.set(String(p.symbol).toUpperCase(), p);
+          const nowTs = Date.now();
+          const cat = marketCatalog[ex] || [];
+          for (const m of cat) {
+            const p = pMap.get(m.symbol);
+            if (!p) continue;
+            const mk = Number(p.markPrice);
+            const fr = Number(p.lastFundingRate);
+            const nf = Number(p.nextFundingTime);
+            if (mk > 0) m.markPx = mk;
+            if (Number.isFinite(fr)) m.fundingRate = fr;
+            if (Number.isFinite(nf)) m.nextFundingTime = nf;
+            const k = C.marketKey(ex, m.symbol);
+            const prev = priceMap[k] || {};
+            priceMap[k] = {
+              ...prev,
+              markPx: mk > 0 ? mk : (prev.markPx || m.lastPx || 0),
+              markTs: mk > 0 ? nowTs : (prev.markTs || 0),
+              fundingRate: Number.isFinite(fr) ? fr : prev.fundingRate,
+              nextFundingTime: Number.isFinite(nf) ? nf : prev.nextFundingTime,
+              ts: nowTs,
+            };
+            if (ui.tab === 'markets' && marketExchangeTab === ex) patchMarketRow(k);
+          }
+          if (ui.exchange === ex) scheduleRender({ trade: true });
         },
       });
       if (marketFetchSeq[exchange] !== seq) return;
@@ -634,17 +667,18 @@
       }
       scheduleRender({ top: true, trade: ui.exchange === exchange, positions: true });
       if (ui.tab === 'markets' && marketExchangeTab === exchange) {
-        renderMarketList();
+        renderMarketList(!hasCached);
         if (!silent && force && hasCached) showToast('已刷新最新行情', { tone: 'ok', duration: 1500 });
       }
     } catch (err) {
       if (marketFetchSeq[exchange] !== seq) return;
       marketLoading[exchange] = false;
       marketErrCodes[exchange] = err?.code || 'ERR';
+      const detail = err?.detail ? ` [${err.detail}]` : '';
       marketErrors[exchange] = err?.code === 'GEO_BLOCKED_451'
-        ? '当前网络地区无法直连 Binance 期货接口（HTTP 451）。'
-        : `行情加载失败：${err?.message || '请检查网络连接'}`;
-      if (ui.tab === 'markets' && marketExchangeTab === exchange) renderMarketList();
+        ? `当前网络地区无法直连 Binance 期货接口（HTTP 451）。${detail}`
+        : `行情加载失败：${err?.message || '请检查网络连接'}${detail}`;
+      if (ui.tab === 'markets' && marketExchangeTab === exchange) renderMarketList(false);
     } finally {
       if (marketFetchSeq[exchange] === seq) {
         marketLoading[exchange] = false;
@@ -653,7 +687,109 @@
     }
   }
 
-  function renderMarketList() {
+  function renderMarketRowHtml(m, exInfo, heldSet) {
+    const k = C.marketKey(marketExchangeTab, m.symbol);
+    const live = priceMap[k] || m;
+    const px = live.lastPx || m.lastPx;
+    const chg = Number.isFinite(live.chg24hPct) ? live.chg24hPct : m.chg24hPct;
+    const fnd = Number.isFinite(live.fundingRate) ? live.fundingRate : m.fundingRate;
+    const watched = isWatched(marketExchangeTab, m.symbol);
+    const selected = ui.exchange === marketExchangeTab && ui.symbol === m.symbol;
+    const isHeld = heldSet.has(m.symbol);
+    const catTagHtml = m.category === 'stock'
+      ? '<span class="cat-tag cat-stock">美股</span>'
+      : (m.category === 'commodity' ? '<span class="cat-tag cat-cmd">大宗</span>' : '');
+    return `
+      <div class="market-row ${selected ? 'selected' : ''}" data-mkt-key="${escHtml(k)}" data-pick-ex="${escHtml(marketExchangeTab)}" data-pick-sym="${escHtml(m.symbol)}">
+        <div class="mkt-left">
+          <button type="button" class="fav-star ${watched ? 'on' : ''}" data-fav-ex="${escHtml(marketExchangeTab)}" data-fav-sym="${escHtml(m.symbol)}" aria-label="${watched ? '移出自选' : '加入自选'}">${watched ? '★' : '☆'}</button>
+          <div class="mkt-name-col">
+            <div class="mkt-coin-line">
+              <span class="mkt-coin">${escHtml(m.coin)}</span>
+              ${catTagHtml}
+              ${isHeld ? '<span class="held-tag">持仓中</span>' : ''}
+            </div>
+            <span class="mkt-sub num">${fmtVolUsd(m.vol24hUsd)} · ${escHtml(m.symbol)}</span>
+          </div>
+        </div>
+        <div class="mkt-px-col num">
+          <span class="mkt-px" data-mf="px" data-prev="${px || 0}">${C.formatPrice(px)}</span>
+          <span class="mkt-chg ${Number(chg) >= 0 ? 'up' : 'down'}" data-mf="chg">${fmtPct(chg, true)}</span>
+        </div>
+        <div class="mkt-fnd-col num">
+          <span class="mkt-fnd ${Number(fnd) > 0 ? 'warn' : (Number(fnd) < 0 ? 'up' : 'muted')}" data-mf="fnd">${fmtFunding(fnd)}</span>
+          <span class="mkt-fnd-sub">/${exInfo.fundingHours}h</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderMarketFootHtml(shown, total) {
+    if (shown < total) {
+      const nextStep = Math.min(MARKET_PAGE_SIZE, total - shown);
+      return `<div class="market-list-foot" id="marketLoadSentinel">
+        <span class="num">已加载成交额前 ${shown} / ${total}</span>
+        <button type="button" class="mini-chip" data-load-more-markets="1">再加载 ${nextStep} 个</button>
+      </div>`;
+    }
+    return `<div class="market-list-foot done" id="marketLoadSentinel">
+      <span class="num">已显示全部 ${total} 个合约（按24h成交额排序）</span>
+    </div>`;
+  }
+
+  function disconnectMarketObserver() {
+    if (marketLoadObserver) {
+      try { marketLoadObserver.disconnect(); } catch {}
+      marketLoadObserver = null;
+    }
+  }
+
+  function attachMarketLoadObserver() {
+    disconnectMarketObserver();
+    if (marketVisibleLimit >= marketFilteredItems.length) return;
+    const sentinel = $('marketLoadSentinel');
+    const container = $('marketList');
+    if (!sentinel || !container || typeof IntersectionObserver !== 'function') return;
+    marketLoadObserver = new IntersectionObserver(entries => {
+      if (entries.some(en => en.isIntersecting)) {
+        loadMoreMarkets();
+      }
+    }, { root: container, rootMargin: '140px 0px' });
+    marketLoadObserver.observe(sentinel);
+  }
+
+  function loadMoreMarkets() {
+    const total = marketFilteredItems.length;
+    if (marketVisibleLimit >= total) return;
+    const prevLimit = marketVisibleLimit;
+    const nextLimit = Math.min(total, prevLimit + MARKET_PAGE_SIZE);
+    marketVisibleLimit = nextLimit;
+
+    const sentinel = $('marketLoadSentinel');
+    if (!sentinel) {
+      renderMarketList(false);
+      return;
+    }
+    const exInfo = C.EXCHANGES[marketExchangeTab];
+    const heldSet = new Set(state.positions.filter(p => p.exchange === marketExchangeTab).map(p => p.symbol));
+    const chunkHtml = marketFilteredItems
+      .slice(prevLimit, nextLimit)
+      .map(m => renderMarketRowHtml(m, exInfo, heldSet))
+      .join('');
+    sentinel.insertAdjacentHTML('beforebegin', chunkHtml);
+
+    if (nextLimit < total) {
+      const nextStep = Math.min(MARKET_PAGE_SIZE, total - nextLimit);
+      sentinel.className = 'market-list-foot';
+      sentinel.innerHTML = `<span class="num">已加载成交额前 ${nextLimit} / ${total}</span><button type="button" class="mini-chip" data-load-more-markets="1">再加载 ${nextStep} 个</button>`;
+    } else {
+      sentinel.className = 'market-list-foot done';
+      sentinel.innerHTML = `<span class="num">已显示全部 ${total} 个合约（按24h成交额排序）</span>`;
+      disconnectMarketObserver();
+    }
+  }
+
+  function renderMarketList(resetPage = true) {
     document.querySelectorAll('#marketExSeg .seg-btn').forEach(btn => {
       const act = btn.dataset.ex === marketExchangeTab;
       btn.classList.toggle('active', act);
@@ -672,7 +808,6 @@
 
     const alertEl = $('marketAlert');
     const err = marketErrors[marketExchangeTab];
-    const errCode = marketErrCodes[marketExchangeTab];
     if (err) {
       alertEl.className = 'inline-alert warn-box';
       const showHlBtn = marketExchangeTab !== 'hyperliquid';
@@ -709,6 +844,8 @@
     });
 
     if (isLoading) {
+      disconnectMarketObserver();
+      marketFilteredItems = [];
       renderMarketSkeleton(marketExchangeTab);
       return;
     }
@@ -734,9 +871,18 @@
       if (aliasHits.length && aliasHits.some(a => coinUp === a || coinUp.includes(a))) return true;
       return false;
     });
+    marketFilteredItems = items;
 
     const container = $('marketList');
+    if (resetPage) {
+      marketVisibleLimit = MARKET_PAGE_SIZE;
+      if (container) container.scrollTop = 0;
+    } else if (marketVisibleLimit < MARKET_PAGE_SIZE) {
+      marketVisibleLimit = MARKET_PAGE_SIZE;
+    }
+
     if (!items.length) {
+      disconnectMarketObserver();
       if (marketFavOnly) {
         const otherFavEx = C.EXCHANGE_IDS.find(ex => ex !== marketExchangeTab && (state.watchlist || []).some(w => w.exchange === ex));
         container.innerHTML = `<div class="empty-state">
@@ -749,42 +895,10 @@
       return;
     }
 
-    container.innerHTML = items.slice(0, 260).map(m => {
-      const k = C.marketKey(marketExchangeTab, m.symbol);
-      const live = priceMap[k] || m;
-      const px = live.lastPx || m.lastPx;
-      const chg = Number.isFinite(live.chg24hPct) ? live.chg24hPct : m.chg24hPct;
-      const fnd = Number.isFinite(live.fundingRate) ? live.fundingRate : m.fundingRate;
-      const watched = isWatched(marketExchangeTab, m.symbol);
-      const selected = ui.exchange === marketExchangeTab && ui.symbol === m.symbol;
-      const isHeld = heldSet.has(m.symbol);
-      const catTagHtml = m.category === 'stock'
-        ? '<span class="cat-tag cat-stock">美股</span>'
-        : (m.category === 'commodity' ? '<span class="cat-tag cat-cmd">大宗</span>' : '');
-      return `
-        <div class="market-row ${selected ? 'selected' : ''}" data-mkt-key="${escHtml(k)}" data-pick-ex="${escHtml(marketExchangeTab)}" data-pick-sym="${escHtml(m.symbol)}">
-          <div class="mkt-left">
-            <button type="button" class="fav-star ${watched ? 'on' : ''}" data-fav-ex="${escHtml(marketExchangeTab)}" data-fav-sym="${escHtml(m.symbol)}" aria-label="${watched ? '移出自选' : '加入自选'}">${watched ? '★' : '☆'}</button>
-            <div class="mkt-name-col">
-              <div class="mkt-coin-line">
-                <span class="mkt-coin">${escHtml(m.coin)}</span>
-                ${catTagHtml}
-                ${isHeld ? '<span class="held-tag">持仓中</span>' : ''}
-              </div>
-              <span class="mkt-sub num">${fmtVolUsd(m.vol24hUsd)} · ${escHtml(m.symbol)}</span>
-            </div>
-          </div>
-          <div class="mkt-px-col num">
-            <span class="mkt-px" data-mf="px" data-prev="${px || 0}">${C.formatPrice(px)}</span>
-            <span class="mkt-chg ${Number(chg) >= 0 ? 'up' : 'down'}" data-mf="chg">${fmtPct(chg, true)}</span>
-          </div>
-          <div class="mkt-fnd-col num">
-            <span class="mkt-fnd ${Number(fnd) > 0 ? 'warn' : (Number(fnd) < 0 ? 'up' : 'muted')}" data-mf="fnd">${fmtFunding(fnd)}</span>
-            <span class="mkt-fnd-sub">/${exInfo.fundingHours}h</span>
-          </div>
-        </div>
-      `;
-    }).join('');
+    const shown = Math.min(items.length, marketVisibleLimit);
+    const rowsHtml = items.slice(0, shown).map(m => renderMarketRowHtml(m, exInfo, heldSet)).join('');
+    container.innerHTML = rowsHtml + renderMarketFootHtml(shown, items.length);
+    attachMarketLoadObserver();
   }
 
   function syncMarketHeldTags() {
@@ -3437,7 +3551,7 @@
 
   function renderAllVisible() {
     renderTopBar();
-    if (ui.tab === 'markets') renderMarketList();
+    if (ui.tab === 'markets') renderMarketList(false);
     if (ui.tab === 'trade') {
       renderTradeHeader();
       patchSymPosMini();
@@ -3533,6 +3647,10 @@
       }
     });
     $('marketList').addEventListener('click', e => {
+      if (e.target.closest('[data-load-more-markets]')) {
+        loadMoreMarkets();
+        return;
+      }
       const sw = e.target.closest('[data-switch-ex]');
       if (sw) {
         marketExchangeTab = sw.dataset.switchEx;
@@ -3551,6 +3669,19 @@
         selectMarket(row.dataset.pickEx, row.dataset.pickSym, true);
       }
     });
+    // 滚动触底自动追加 20 条（配合 IntersectionObserver 双保险，兼容各类移动端 WebView）
+    let mktScrollRaf = 0;
+    $('marketList').addEventListener('scroll', () => {
+      if (mktScrollRaf || marketVisibleLimit >= marketFilteredItems.length) return;
+      mktScrollRaf = requestAnimationFrame(() => {
+        mktScrollRaf = 0;
+        const box = $('marketList');
+        if (!box) return;
+        if (box.scrollTop + box.clientHeight >= box.scrollHeight - 140) {
+          loadMoreMarkets();
+        }
+      });
+    }, { passive: true });
 
     // Tab 2: 周期 / 叠加 / 迷你持仓条 / 交易底座
     $('tfGroup').addEventListener('click', e => {
