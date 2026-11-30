@@ -97,8 +97,12 @@
       this.pickCallback = null;
 
       this.candles = [];
+      this.livePrice = 0;
+      this._lastCursorY = null;
+      this.axisPctEl = null;
       this._syncing = false;
       this._resizeHandler = null;
+      this._leaveHandler = null;
       this._ensureCharts();
     }
 
@@ -226,6 +230,17 @@
       this.macdChart?.timeScale().subscribeVisibleLogicalRangeChange(syncRange);
 
       this.chart.subscribeCrosshairMove(param => {
+        const plotW = Math.max(0, (this.mainEl?.clientWidth || 0) - this._rightAxisWidth());
+        const plotH = this._plotHeight();
+        if (param && param.point && Number.isFinite(param.point.y)
+          && param.point.x >= 0 && param.point.x <= plotW
+          && param.point.y >= 0 && param.point.y <= plotH) {
+          this._lastCursorY = param.point.y;
+          this._updateAxisPct(param.point.y);
+        } else {
+          this._hideAxisPct();
+        }
+
         if (!this.onCrosshair) return;
         if (param && param.point && param.time != null) {
           const idx = this._findIndexByTime(param.time);
@@ -237,6 +252,18 @@
           this.onCrosshair(lastIdx >= 0 ? this.candles[lastIdx] : null, this._maValuesAtIndex(lastIdx), false);
         }
       });
+
+      if (this.mainEl && !this.axisPctEl) {
+        const badge = document.createElement('div');
+        badge.className = 'chart-axis-pct num';
+        badge.setAttribute('aria-hidden', 'true');
+        badge.dataset.show = 'false';
+        badge.dataset.dir = 'flat';
+        this.mainEl.appendChild(badge);
+        this.axisPctEl = badge;
+        this._leaveHandler = () => this._hideAxisPct();
+        this.mainEl.addEventListener('pointerleave', this._leaveHandler);
+      }
 
       this.chart.subscribeClick(param => {
         if (!this.pickCallback || !param || !param.point || !this.candleSeries) return;
@@ -264,6 +291,82 @@
         this._ro.observe(this.mainEl.parentElement);
       }
       this.setOverlays(this.overlays);
+    }
+
+    _rightAxisWidth() {
+      try {
+        const w = this.chart?.priceScale('right')?.width();
+        if (Number.isFinite(w) && w > 20) return Math.ceil(w);
+      } catch {}
+      return 66;
+    }
+
+    _plotHeight() {
+      const total = this.mainEl?.clientHeight || 0;
+      let tsH = 26;
+      try {
+        const h = this.chart?.timeScale()?.height?.();
+        if (Number.isFinite(h) && h > 0) tsH = h;
+      } catch {}
+      return Math.max(40, total - tsH);
+    }
+
+    _getRefPrice() {
+      if (Number.isFinite(this.livePrice) && this.livePrice > 0) return this.livePrice;
+      const n = this.candles.length;
+      return n ? this.candles[n - 1].close : 0;
+    }
+
+    _hideAxisPct() {
+      this._lastCursorY = null;
+      if (this.axisPctEl) this.axisPctEl.dataset.show = 'false';
+    }
+
+    _updateAxisPct(y) {
+      const el = this.axisPctEl;
+      if (!el || !this.candleSeries || !Number.isFinite(y)) return;
+      const plotH = this._plotHeight();
+      if (y < 0 || y > plotH) {
+        el.dataset.show = 'false';
+        return;
+      }
+      const cursorPx = this.candleSeries.coordinateToPrice(y);
+      const refPx = this._getRefPrice();
+      if (!Number.isFinite(cursorPx) || !(cursorPx > 0) || !(refPx > 0)) {
+        el.dataset.show = 'false';
+        return;
+      }
+      const pct = ((cursorPx - refPx) / refPx) * 100;
+      const abs = Math.abs(pct);
+      let txt;
+      let dir = 'flat';
+      if (abs < 0.005) {
+        txt = '0.00%';
+      } else {
+        dir = pct > 0 ? 'up' : 'down';
+        const sign = pct > 0 ? '+' : '';
+        txt = abs >= 100 ? `${sign}${pct.toFixed(1)}%` : `${sign}${pct.toFixed(2)}%`;
+      }
+      const axisW = Math.max(66, this._rightAxisWidth());
+      const pillH = 18;
+      // 紧贴 Lightweight Charts 原生十字光标价格标签下方；贴底时自动翻到上方避免被时间轴裁切
+      const belowTop = y + 11;
+      const top = (belowTop + pillH <= plotH - 2)
+        ? belowTop
+        : Math.max(2, y - 11 - pillH);
+
+      if (el.textContent !== txt) el.textContent = txt;
+      if (el.dataset.dir !== dir) el.dataset.dir = dir;
+      el.style.width = `${axisW}px`;
+      el.style.transform = `translate3d(0, ${top.toFixed(1)}px, 0)`;
+      el.dataset.show = 'true';
+    }
+
+    setLivePrice(px) {
+      const v = Number(px);
+      if (!(v > 0)) return;
+      this.livePrice = v;
+      if (this._lastCursorY != null) this._updateAxisPct(this._lastCursorY);
     }
 
     _findIndexByTime(t) {
@@ -338,8 +441,10 @@
         timeScale: { timeVisible: this.tf !== '1D' && this.tf !== '1W', secondsVisible: false },
       });
 
-      const refPx = this.candles.length ? this.candles[this.candles.length - 1].close : 100;
-      const fmt = priceFormatFor(refPx);
+      const refPx = this.candles.length ? this.candles[this.candles.length - 1].close : 0;
+      this.livePrice = refPx > 0 ? refPx : 0;
+      this._hideAxisPct();
+      const fmt = priceFormatFor(refPx || 100);
       this.candleSeries.applyOptions({ priceFormat: fmt });
       this.candleSeries.setData(this.candles.map(b => ({
         time: b.time, open: b.open, high: b.high, low: b.low, close: b.close,
@@ -384,6 +489,8 @@
       } else {
         this.candles.push(clean);
       }
+      this.livePrice = clean.close;
+      if (this._lastCursorY != null) this._updateAxisPct(this._lastCursorY);
 
       const T = this._t();
       try {
@@ -592,6 +699,9 @@
 
     destroy() {
       if (this._resizeHandler) root.removeEventListener('resize', this._resizeHandler);
+      if (this._leaveHandler && this.mainEl) this.mainEl.removeEventListener('pointerleave', this._leaveHandler);
+      try { this.axisPctEl?.remove(); } catch {}
+      this.axisPctEl = null;
       try { this._ro?.disconnect(); } catch {}
       try { this.chart?.remove(); } catch {}
       try { this.volChart?.remove(); } catch {}

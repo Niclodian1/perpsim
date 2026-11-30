@@ -897,9 +897,58 @@ button:active:not(:disabled) {
   width: 100%;
   position: relative;
 }
-.chart-main { flex: 1; min-height: 120px; }
+.chart-main { flex: 1; min-height: 120px; overflow: hidden; }
 .chart-vol { height: 52px; flex-shrink: 0; border-top: 1px solid var(--border); }
 .chart-macd { height: 66px; flex-shrink: 0; border-top: 1px solid var(--border); }
+
+/* 右侧价格轴十字光标距最新价百分比徽标（紧贴原生价格标签下方，纯 GPU 位移） */
+.chart-axis-pct {
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: 18px;
+  line-height: 18px;
+  padding: 0 5px;
+  text-align: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  border-radius: 3px 0 0 3px;
+  pointer-events: none;
+  z-index: 6;
+  will-change: transform, opacity;
+  opacity: 0;
+  visibility: hidden;
+  background: var(--surface-3);
+  color: var(--ink);
+  border-left: 2px solid var(--border-strong);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+  transition: opacity 80ms linear;
+}
+.chart-axis-pct[data-show="true"] {
+  opacity: 1;
+  visibility: visible;
+}
+.chart-axis-pct[data-dir="up"] {
+  background: rgba(16, 185, 129, 0.92);
+  color: #031912;
+  border-left-color: #34d399;
+}
+.chart-axis-pct[data-dir="down"] {
+  background: rgba(244, 63, 94, 0.92);
+  color: #ffffff;
+  border-left-color: #fb7185;
+}
+html[data-theme="light"] .chart-axis-pct[data-dir="up"] {
+  background: #059669;
+  color: #ffffff;
+  border-left-color: #34d399;
+}
+html[data-theme="light"] .chart-axis-pct[data-dir="down"] {
+  background: #e11d48;
+  color: #ffffff;
+  border-left-color: #fb7185;
+}
 
 .chart-overlay {
   position: absolute;
@@ -1385,10 +1434,44 @@ html[data-theme="light"] .chart-overlay {
 .kpi-label { font-size: 11px; color: var(--muted); }
 .kpi-val { font-size: 16px; font-weight: 800; margin-top: 2px; }
 
+.eq-chart-wrap {
+  position: relative;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  padding: 4px 56px 4px 2px;
+  overflow: hidden;
+}
 .eq-svg {
   width: 100%;
-  height: 128px;
+  height: 124px;
   display: block;
+}
+.eq-axis-labels {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  right: 6px;
+  width: 50px;
+  pointer-events: none;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--muted);
+}
+.eq-axis-lbl {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+  white-space: nowrap;
+}
+.eq-axis-lbl.base {
+  color: var(--ink-2);
+  font-weight: 700;
+}
+.eq-caption {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: -2px;
 }
 
 .attr-table {

@@ -608,7 +608,8 @@
 
     state.positions.push(pos);
     state.updatedAt = ts;
-    appendEquityPoint(state, { [marketKey(exchange, symbol)]: price }, ts);
+    const eqMap = { ...(order?.priceMap && typeof order.priceMap === 'object' ? order.priceMap : {}), [marketKey(exchange, symbol)]: price };
+    appendEquityPoint(state, eqMap, ts);
     return { ok: true, state, position: pos };
   }
 
@@ -671,6 +672,8 @@
     pos.liqPrice = estimateLiqPrice(pos, cfg.mmr, feeRate);
     touchPosR(pos, price);
     state.updatedAt = ts;
+    const eqMap = { ...(opts?.priceMap && typeof opts.priceMap === 'object' ? opts.priceMap : {}), [marketKey(pos.exchange, pos.symbol)]: price };
+    appendEquityPoint(state, eqMap, ts);
     return { ok: true, state, position: pos };
   }
 
@@ -847,7 +850,8 @@
     }
 
     state.updatedAt = ts;
-    appendEquityPoint(state, { [marketKey(pos.exchange, pos.symbol)]: fillPrice }, ts);
+    const eqMap = { ...(opts?.priceMap && typeof opts.priceMap === 'object' ? opts.priceMap : {}), [marketKey(pos.exchange, pos.symbol)]: fillPrice };
+    appendEquityPoint(state, eqMap, ts);
     return { ok: true, state, trade };
   }
 
@@ -861,14 +865,22 @@
 
   function appendEquityPoint(state, priceMap, ts = Date.now()) {
     if (!Array.isArray(state.equityCurve)) state.equityCurve = [];
+    const initCap = Number(state?.cfg?.initialCapital) || DEFAULT_CFG.initialCapital;
+    if (!state.equityCurve.length) {
+      state.equityCurve.push({ ts: Number(state.createdAt) || ts, equity: r2(initCap) });
+    }
     const eq = accountSummary(state, priceMap).equity;
     const last = state.equityCurve[state.equityCurve.length - 1];
-    if (last && Math.abs(ts - last.ts) < 60_000) {
+    // 永远保留第 0 个初始本金锚点，仅在已有 >=2 个点时合并 60s 内的短时点位
+    if (state.equityCurve.length > 1 && last && Math.abs(ts - last.ts) < 60_000) {
       last.equity = eq;
       last.ts = ts;
     } else {
       state.equityCurve.push({ ts, equity: eq });
-      if (state.equityCurve.length > 500) state.equityCurve.shift();
+      if (state.equityCurve.length > 500) {
+        // 裁剪时保留初始锚点后的历史，避免丢起点
+        state.equityCurve.splice(1, state.equityCurve.length - 500);
+      }
     }
   }
 
@@ -986,6 +998,7 @@
         if (tr.margin > 0) tr.netPnlPctMargin = r2((tr.netPnl / tr.margin) * 100);
       }
       state.updatedAt = Date.now();
+      appendEquityPoint(state, {}, state.updatedAt);
     }
     state.pendingFunding.splice(idx, 1);
     return { state, fundingCount, fundingNetU: r4(fundingNetU) };
@@ -1446,13 +1459,17 @@
     const avgMaxR = maxRVals.length ? r2(maxRVals.reduce((a, b) => a + b, 0) / maxRVals.length) : null;
     const profitFactor = grossLoss > 0 ? r2(grossWin / grossLoss) : (grossWin > 0 ? Infinity : null);
 
+    const ddSeries = Array.isArray(state?.equityCurve) && state.equityCurve.length
+      ? [...state.equityCurve, { ts: Date.now(), equity: acct.equity }]
+      : [{ ts: Date.now() - 1000, equity: acct.initialCapital }, { ts: Date.now(), equity: acct.equity }];
+
     return {
       account: acct,
       tradeCount: n,
       winCount: wins,
       winRate: n ? r2((wins / n) * 100) : null,
       profitFactor,
-      maxDrawdownPct: computeMaxDrawdownPct(state?.equityCurve),
+      maxDrawdownPct: computeMaxDrawdownPct(ddSeries),
       avgR,
       avgMaxR,
       sumGrossPnl: r2(sumGrossPnl),

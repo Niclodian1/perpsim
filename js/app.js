@@ -82,6 +82,7 @@
   const dirtyMarketKeys = new Set();
   let prevTopEquity = null;
   let prevTradePx = null;
+  let lastStatsLiveRefresh = 0;
 
   // 开单表单态
   const orderDraft = {
@@ -423,6 +424,9 @@
         patchPositionsTab();
       } else if (ui.tab === 'trade') {
         renderTradeDock();
+      } else if (ui.tab === 'review' && reviewSubtab === 'stats' && Date.now() - lastStatsLiveRefresh > 1200) {
+        lastStatsLiveRefresh = Date.now();
+        renderReviewTab(false);
       }
     }
     if (dirty.markets) {
@@ -944,6 +948,7 @@
     const q = getQuote(ui.exchange, ui.symbol);
     const px = getTradablePrice(ui.exchange, ui.symbol);
     const exInfo = C.EXCHANGES[ui.exchange];
+    if (px > 0) chartCtrl?.setLivePrice(px);
 
     const pxEl = $('tradeLastPx');
     const nextPxStr = px > 0 ? C.formatPrice(px) : '—';
@@ -1412,33 +1417,81 @@
   }
 
   // ---- Tab 4: 复盘与设置 ----
-  function buildEquitySvg(curve, initCap) {
-    const pts = (Array.isArray(curve) && curve.length >= 2)
-      ? curve
-      : [{ ts: Date.now() - 1000, equity: initCap }, { ts: Date.now(), equity: initCap }];
-    const vals = pts.map(p => Number(p.equity) || initCap);
-    const minV = Math.min(...vals, initCap);
-    const maxV = Math.max(...vals, initCap);
-    const span = Math.max(1, maxV - minV);
-    const W = 320, H = 116, padX = 8, padY = 12;
+  function fmtAxisEquity(v) {
+    const x = Number(v);
+    if (!Number.isFinite(x)) return '—';
+    if (Math.abs(x) >= 100000) return `${(x / 1000).toFixed(1)}k`;
+    return x.toLocaleString('en-US', { maximumFractionDigits: 0 });
+  }
+
+  function buildEquitySvg(curve, initCap, liveEquity = null) {
+    const raw = Array.isArray(curve)
+      ? curve.filter(p => p && Number.isFinite(Number(p.equity)))
+      : [];
+    const pts = [];
+    // 始终保留初始本金作为第 0 锚点
+    if (!raw.length || Math.abs(Number(raw[0].equity) - initCap) > 0.01) {
+      pts.push({ ts: (raw[0]?.ts || Date.now()) - 1000, equity: initCap });
+    }
+    for (const p of raw) pts.push({ ts: Number(p.ts) || Date.now(), equity: Number(p.equity) });
+
+    // 追加当前实时净值（含持仓浮盈亏），确保曲线末段与右上角实时盈亏严格一致
+    const curEq = Number.isFinite(Number(liveEquity)) ? Number(liveEquity) : (pts[pts.length - 1]?.equity ?? initCap);
+    const lastPt = pts[pts.length - 1];
+    if (!lastPt || pts.length < 2 || Math.abs(lastPt.equity - curEq) >= 0.01) {
+      pts.push({ ts: Date.now(), equity: curEq });
+    }
+    if (pts.length < 2) {
+      pts.push({ ts: Date.now(), equity: curEq });
+    }
+
+    const vals = pts.map(p => p.equity);
+    const rawMin = Math.min(...vals, initCap);
+    const rawMax = Math.max(...vals, initCap);
+    // 设定最小纵轴刻度下限（至少初始本金 ±0.5%，合计 1%），防止刚开仓的 -0.02% 手续费被放大撑满整张图造成“断崖下跌”错觉
+    const minHalfSpan = Math.max(initCap * 0.005, 10);
+    const maxUp = Math.max(0, rawMax - initCap);
+    const maxDn = Math.max(0, initCap - rawMin);
+    const padUp = Math.max(maxUp * 1.18, maxDn * 0.22, minHalfSpan);
+    const padDn = Math.max(maxDn * 1.18, maxUp * 0.22, minHalfSpan);
+    const topV = initCap + padUp;
+    const botV = Math.max(0, initCap - padDn);
+    const span = Math.max(1, topV - botV);
+
+    const W = 320, H = 124, padX = 6, padY = 10;
+    const mapY = v => padY + (1 - (v - botV) / span) * (H - padY * 2);
     const coords = pts.map((p, i) => {
       const x = padX + (i / Math.max(1, pts.length - 1)) * (W - padX * 2);
-      const y = padY + (1 - ((Number(p.equity) || initCap) - minV) / span) * (H - padY * 2);
+      const y = mapY(p.equity);
       return [x, y];
     });
+    const baseY = mapY(initCap);
     const lineD = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(' ');
-    const areaD = `${lineD} L${coords[coords.length - 1][0].toFixed(1)},${(H - padY).toFixed(1)} L${coords[0][0].toFixed(1)},${(H - padY).toFixed(1)} Z`;
-    const baseY = padY + (1 - (initCap - minV) / span) * (H - padY * 2);
-    const isUp = vals[vals.length - 1] >= initCap;
+    // 面积填充以初始本金虚线为基准（盈利向上填绿、回撤向下填红）
+    const areaD = `${lineD} L${coords[coords.length - 1][0].toFixed(1)},${baseY.toFixed(1)} L${coords[0][0].toFixed(1)},${baseY.toFixed(1)} Z`;
+    const isUp = curEq >= initCap;
     const stroke = isUp ? 'var(--up)' : 'var(--down)';
     const fill = isUp ? 'rgba(16,185,129,0.16)' : 'rgba(244,63,94,0.16)';
+    const lastCoord = coords[coords.length - 1];
+    const basePct = (baseY / H) * 100;
+    const showTopLbl = basePct > 22;
+    const showBotLbl = basePct < 78;
 
     return `
-      <svg class="eq-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="账户净值曲线">
-        <line x1="${padX}" y1="${baseY.toFixed(1)}" x2="${W - padX}" y2="${baseY.toFixed(1)}" stroke="var(--border-strong)" stroke-dasharray="4 3" stroke-width="1" />
-        <path d="${areaD}" fill="${fill}" />
-        <path d="${lineD}" fill="none" stroke="${stroke}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
-      </svg>
+      <div class="eq-chart-wrap" data-eq-top="${topV.toFixed(2)}" data-eq-bot="${botV.toFixed(2)}" data-eq-cur="${curEq.toFixed(2)}">
+        <svg class="eq-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="账户净值曲线">
+          <line x1="${padX}" y1="${baseY.toFixed(1)}" x2="${W - padX}" y2="${baseY.toFixed(1)}" stroke="var(--border-strong)" stroke-dasharray="4 3" stroke-width="1" />
+          <path d="${areaD}" fill="${fill}" />
+          <path d="${lineD}" fill="none" stroke="${stroke}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+          <circle cx="${lastCoord[0].toFixed(1)}" cy="${lastCoord[1].toFixed(1)}" r="3" fill="${stroke}" />
+        </svg>
+        <div class="eq-axis-labels num" aria-hidden="true">
+          ${showTopLbl ? `<span class="eq-axis-lbl" style="top:10%">${fmtAxisEquity(topV)}</span>` : ''}
+          <span class="eq-axis-lbl base" style="top:${basePct.toFixed(1)}%">${fmtAxisEquity(initCap)}</span>
+          ${showBotLbl ? `<span class="eq-axis-lbl" style="top:90%">${fmtAxisEquity(botV)}</span>` : ''}
+        </div>
+      </div>
+      <div class="eq-caption">实时净值（含手续费、资金费与持仓浮盈亏；虚线为初始本金 ${fmtU(initCap, { digits: 0 })}）</div>
     `;
   }
 
@@ -1491,7 +1544,7 @@
             <span>资金曲线</span>
             <span class="num ${a.totalPnl >= 0 ? 'up' : 'down'}">${fmtU(a.totalPnl, { signed: true })} (${fmtPct(a.totalPnlPct, true)})</span>
           </div>
-          ${buildEquitySvg(state.equityCurve, a.initialCapital)}
+          ${buildEquitySvg(state.equityCurve, a.initialCapital, a.equity)}
           <div class="kpi-grid num">
             <div class="kpi-box"><div class="kpi-label">账户净值 / 初始本金</div><div class="kpi-val">${fmtU(a.equity)} <span class="muted" style="font-size:11px">/ ${fmtU(a.initialCapital, { digits: 0 })}</span></div></div>
             <div class="kpi-box"><div class="kpi-label">胜率 / 成交笔数</div><div class="kpi-val">${st.winRate != null ? st.winRate.toFixed(1) + '%' : '—'} <span class="muted" style="font-size:11px">(${st.winCount}/${st.tradeCount})</span></div></div>
@@ -2443,6 +2496,7 @@
         logic,
         note,
         tags: { market: marketTags, entry: entryTags },
+        priceMap,
         ts: Date.now(),
       });
       if (!res.ok) {
@@ -2871,6 +2925,7 @@
         addMargin: amtRead.value,
         useFloatProfit: addDraft.mode === 'float',
         logic: $('addNoteInput').value.trim() || (addDraft.mode === 'float' ? '浮盈加仓' : '余额加仓'),
+        priceMap,
         ts: Date.now(),
       });
       if (!res.ok) {
@@ -2988,6 +3043,7 @@
         ratio: captured.ratio,
         reason: captured.reason,
         exitLogic: captured.exitLogic,
+        priceMap,
         ts: Date.now(),
       });
       if (!res.ok) {
