@@ -16,22 +16,41 @@
   const OKX_TF = { '1m': '1m', '5m': '5m', '15m': '15m', '1H': '1H', '4H': '4H', '1D': '1D', '1W': '1W' };
   const BN_TF = { '1m': '1m', '5m': '5m', '15m': '15m', '1H': '1h', '4H': '4h', '1D': '1d', '1W': '1w' };
 
-  // 官方多域名容灾列表（www.binance.com/fapi 与 www.okx.com / www.okx.ac 均实测支持浏览器 CORS）
+  // 官方多域名容灾列表（www.binance.com / www.binance.info 与 www.okx.com / www.okx.ac / www.okx.cab 均实测支持浏览器 CORS）
   const EXCHANGE_HOSTS = {
     okx: ['https://www.okx.com', 'https://www.okx.ac', 'https://www.okx.cab'],
-    binance: ['https://www.binance.com', 'https://fapi.binance.com'],
+    binance: ['https://www.binance.com', 'https://www.binance.info', 'https://fapi.binance.com'],
   };
   const preferredHosts = {
     okx: EXCHANGE_HOSTS.okx[0],
     binance: EXCHANGE_HOSTS.binance[0],
   };
+  const META_LS_PREFIX = 'perpsim_exmeta_v1:';
+  const META_TTL_MS = 12 * 3600_000;
   const metaCache = { okx: null, binance: null };
+  const metaInFlight = { okx: null, binance: null };
+  const metaListeners = { okx: new Set(), binance: new Set() };
 
   // 贵金属 / 能源 / 外汇等大宗商品永续标识集合（用于从 TradFi / HIP-3 中与美股精准区分）
   const COMMODITY_COINS = new Set([
     'XAU', 'XAG', 'XPT', 'XPD', 'XCU', 'GOLD', 'SILVER', 'PLATINUM', 'PALLADIUM', 'COPPER', 'ALUMINIUM',
-    'CL', 'BZ', 'NG', 'NATGAS', 'WTI', 'BRENT', 'BRENTOIL', 'H100', 'EUR', 'JPY', 'GBP', 'DXY',
+    'CL', 'BZ', 'NG', 'NATGAS', 'WTI', 'BRENT', 'BRENTOIL', 'H100', 'EUR', 'JPY', 'GBP', 'DXY', 'USDBRL',
   ]);
+
+  // 经 OKX / Binance 实盘合约校验且与加密货币零冲突的美股/全球股指/ETF 永续兜底集合
+  // （当 600KB~1.2MB 的 instruments / exchangeInfo 尚未返回或慢网超时时，确保美股分类秒出、绝不出现「美股 0」）
+  const KNOWN_STOCK_COINS = new Set((
+    'AAOI,AAPL,ABBV,ACN,ADBE,ADI,AEHR,AGPU,AKAM,ALAB,AMAT,AMC,AMD,AMDL,AMGN,AMZN,ANET,ANT,ANTHROPIC,APLD,APP,ARM,ARTY,ASML,ASTS,AVGO,AXTI,' +
+    'BABA,BAC,BBX,BE,BIDU,BILI,BITO,BMNR,BNC,BOT,BRKB,BSP,BWET,BX,BYD,CAT,CBRS,CCJ,CEG,CGNX,CIEN,COHR,COIN,COST,CRCL,CRDO,CRM,CRML,CRWD,CRWV,CSCO,' +
+    'CSOPSAMSUNG2L,CSOPSKHYNIX2L,CVNA,CXMT,CYPH,DDOG,DELL,DIS,DJT,DKNG,DRAM,EBAY,EIDO,EQT,ETN,EWJ,EWT,EWY,EWZ,EWZS,FLEX,FLNC,FLY,FRHC,FWDI,' +
+    'GDX,GE,GEV,GIGADEV,GILD,GLW,GME,GOOGL,GPRO,GS,GTLB,HANMI,HD,HIMS,HK0625,HK0700,HK0992,HK1810,HK1888,HOOD,HPE,HUT,HYUNDAI,' +
+    'IBIT,IBKR,IBM,IGV,ILMN,INFQ,INTC,INTW,IONQ,IREN,ISRG,IWM,JD,JNJ,JP225,JPM,KIOXIA,KLAC,KO,KODEX200,KORU,KR200,KSTR,KUAISHOU,KWEB,' +
+    'LGELECTRONICS,LI,LITE,LLY,LRCX,LUNR,LYTE,MARA,MCD,MDB,MDT,MEITUAN,MELI,META,MINIMAX,MOONSHOT,MP,MPWR,MRK,MRNA,MRVL,MSFT,MSTR,MSTU,MU,MURATA,MUU,MVLL,' +
+    'NAVER,NBIS,NET,NFLX,NIO,NKE,NOK,NOW,NU,NVDA,NVDL,NVO,OKLO,OKTA,ONDS,OPENAI,ORCL,OSCR,OURA,OUST,OXY,PANW,PATH,PAYP,PDD,PENG,PEP,PFE,PLTR,POET,POPMART,PURR,PYPL,' +
+    'QCOM,QNTX,QQQ,RAM,RDDT,RDW,RIOT,RIVN,RKLB,ROK,RUM,SAMSUNG,SAMSUNGEM,SECZ,SHAZ,SHEIN,SHLD,SHOP,SIMO,SKDD,SKHY,SKHYNIX,SKUU,SMCI,SMH,SMR,SNDK,SNOW,SNPS,SNXX,' +
+    'SOFI,SOFTBANK,SONY,SOXL,SOXS,SOXX,SPCH,SPCX,SPY,SQQQ,SSPC,STM,STRC,STXX,TBT,TEAM,TEM,TENCENT,TER,TLT,TMF,TQQQ,TSEM,TSLA,TSLL,TSM,TTMI,TTWO,TWLO,TWST,TXN,TZA,' +
+    'UBER,UMC,UNH,UNITREE,URNM,US100,US500,USAR,USDEX,USO,UVXY,V,VICR,VKTX,VRT,VST,WDC,WEN,WMT,WUXIBIO,XBI,XIAOMI,XLE,XLF,XLV,XOM,ZCSH,ZHIPU,ZHONGJI,ZM,ZS'
+  ).split(','));
 
   function normalizeSymbol(exchange, symbol) {
     const raw = String(symbol || '').trim();
@@ -63,6 +82,12 @@
     if (typeof fetchFn !== 'function') throw makeExchangeError('NO_FETCH', opts.exchange || '', '当前环境不支持 fetch');
     const url = buildUrl(targetUrl, opts.proxyBaseUrl);
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const extSignal = opts.signal;
+    const onExtAbort = () => ctrl?.abort();
+    if (extSignal && ctrl) {
+      if (extSignal.aborted) ctrl.abort();
+      else extSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
     const timer = ctrl ? setTimeout(() => ctrl.abort(), opts.timeoutMs || 15000) : null;
     try {
       const res = await fetchFn(url, {
@@ -94,10 +119,13 @@
       throw makeExchangeError('NETWORK_OR_CORS', opts.exchange || '', `网络无法直连 ${opts.exchange || '交易所'}（请检查网络/代理节点，或改选 Hyperliquid / OKX）`);
     } finally {
       if (timer) clearTimeout(timer);
+      if (extSignal && ctrl) {
+        try { extSignal.removeEventListener('abort', onExtAbort); } catch {}
+      }
     }
   }
 
-  // 带自动多域名容灾与首选记忆的交易所 REST 请求（配了 proxyBaseUrl 时直接走用户代理）
+  // 带自动多域名容灾、慢节点并发对冲（Hedged Failover）与首选记忆的交易所 REST 请求
   async function requestExchangeJson(exchange, pathAndQuery, opts = {}) {
     const hosts = EXCHANGE_HOSTS[exchange];
     if (!hosts || !hosts.length) throw makeExchangeError('INVALID_EXCHANGE', exchange, '未知交易所');
@@ -106,23 +134,83 @@
     }
     const pref = preferredHosts[exchange] || hosts[0];
     const order = [pref, ...hosts.filter(h => h !== pref)];
-    let lastErr = null;
-    let err451 = null;
-    for (let i = 0; i < order.length; i++) {
-      const host = order[i];
-      try {
-        const perTryTimeout = i === 0 ? (opts.timeoutMs || 12000) : Math.min(opts.timeoutMs || 10000, 9000);
-        const data = await requestJson(`${host}${pathAndQuery}`, { ...opts, exchange, timeoutMs: perTryTimeout });
-        preferredHosts[exchange] = host;
-        return data;
-      } catch (err) {
-        lastErr = err;
-        if (err?.code === 'GEO_BLOCKED_451') err451 = err;
-        // 429 频控无需再轰炸备用域名
-        if (err?.code === 'RATE_LIMIT') throw err;
-      }
+    if (order.length === 1) {
+      const data = await requestJson(`${order[0]}${pathAndQuery}`, { ...opts, exchange });
+      preferredHosts[exchange] = order[0];
+      return data;
     }
-    throw err451 || lastErr;
+
+    const hedgeDelayMs = Number.isFinite(Number(opts.hedgeDelayMs)) ? Math.max(200, Number(opts.hedgeDelayMs)) : 3000;
+    return new Promise((resolve, reject) => {
+      let launched = 0;
+      let settled = 0;
+      let done = false;
+      let err451 = null;
+      let lastErr = null;
+      const controllers = [];
+      const timers = [];
+
+      const cleanup = () => {
+        for (const t of timers) clearTimeout(t);
+        timers.length = 0;
+        for (const c of controllers) {
+          try { c.abort(); } catch {}
+        }
+      };
+
+      const launchNext = () => {
+        if (done || launched >= order.length) return;
+        const idx = launched++;
+        const host = order[idx];
+        const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        if (ac) controllers.push(ac);
+        const perTryTimeout = idx === 0 ? (opts.timeoutMs || 14000) : Math.max(10000, opts.timeoutMs || 12000);
+
+        requestJson(`${host}${pathAndQuery}`, { ...opts, exchange, timeoutMs: perTryTimeout, signal: ac?.signal })
+          .then(data => {
+            if (done) return;
+            done = true;
+            preferredHosts[exchange] = host;
+            for (const t of timers) clearTimeout(t);
+            for (const c of controllers) {
+              if (c !== ac) try { c.abort(); } catch {}
+            }
+            resolve(data);
+          })
+          .catch(err => {
+            if (done) return;
+            settled++;
+            lastErr = err;
+            if (err?.code === 'GEO_BLOCKED_451') err451 = err;
+            if (err?.code === 'RATE_LIMIT') {
+              done = true;
+              cleanup();
+              reject(err);
+              return;
+            }
+            // 快速失败时立刻切下一个镜像，不等对冲定时器
+            if (launched < order.length && settled === launched) {
+              launchNext();
+              return;
+            }
+            if (settled >= order.length) {
+              done = true;
+              cleanup();
+              reject(err451 || lastErr);
+            }
+          });
+
+        // 若主节点长时间挂起（例如被 DNS 污染黑洞），自动延迟对冲并发请求备用镜像
+        if (launched < order.length) {
+          const tm = setTimeout(() => {
+            if (!done && launched === idx + 1) launchNext();
+          }, hedgeDelayMs);
+          timers.push(tm);
+        }
+      };
+
+      launchNext();
+    });
   }
 
   // ---- K线归一化与严格升序去重 ----
@@ -232,6 +320,8 @@
         else if (meta.instCategory === '4') category = 'commodity';
       } else if (COMMODITY_COINS.has(coin)) {
         category = 'commodity';
+      } else if (KNOWN_STOCK_COINS.has(coin)) {
+        category = 'stock';
       }
       out.push({
         exchange: 'okx',
@@ -245,7 +335,7 @@
         vol24hUsd: volCcy * lastPx,
         fundingRate: null,
         fundingHours: 8,
-        maxLeverage: meta?.maxLeverage || 100,
+        maxLeverage: meta?.maxLeverage || (category === 'stock' ? 50 : 100),
       });
     }
     return out.sort((a, b) => b.vol24hUsd - a.vol24hUsd);
@@ -277,12 +367,38 @@
     const arr = Array.isArray(infoRaw?.symbols) ? infoRaw.symbols : [];
     for (const s of arr) {
       if (!s || !s.symbol) continue;
+      const subTypes = Array.isArray(s.underlyingSubType) ? s.underlyingSubType : [];
+      const contractType = String(s.contractType || '');
+      const underlyingType = String(s.underlyingType || '');
+      const isTradFi = contractType === 'TRADIFI_PERPETUAL'
+        || subTypes.some(t => /^tradfi$/i.test(t))
+        || /EQUITY|COMMODITY|FX|PREMARKET/i.test(underlyingType);
       map.set(String(s.symbol).toUpperCase(), {
         status: String(s.status || 'TRADING'),
-        subTypes: Array.isArray(s.underlyingSubType) ? s.underlyingSubType : [],
+        contractType,
+        underlyingType,
+        isTradFi,
+        subTypes,
       });
     }
     return map;
+  }
+
+  function classifyBinanceMeta(coin, info) {
+    if (info) {
+      const isTradFi = !!info.isTradFi
+        || info.contractType === 'TRADIFI_PERPETUAL'
+        || (Array.isArray(info.subTypes) && info.subTypes.some(t => /^tradfi$/i.test(t)))
+        || /EQUITY|COMMODITY|FX|PREMARKET/i.test(info.underlyingType || '');
+      if (isTradFi) {
+        const isCmd = info.underlyingType === 'COMMODITY' || info.underlyingType === 'FX' || COMMODITY_COINS.has(coin);
+        return { category: isCmd ? 'commodity' : 'stock', isTradFi: true };
+      }
+      return { category: COMMODITY_COINS.has(coin) ? 'commodity' : 'crypto', isTradFi: false };
+    }
+    if (COMMODITY_COINS.has(coin)) return { category: 'commodity', isTradFi: true };
+    if (KNOWN_STOCK_COINS.has(coin)) return { category: 'stock', isTradFi: true };
+    return { category: 'crypto', isTradFi: false };
   }
 
   function normalizeBinanceMarkets(tickersRaw, premRaw, infoMap = null) {
@@ -301,13 +417,7 @@
       if (!(lastPx > 0)) continue;
       const prem = pMap.get(sym);
       const coin = sym.replace(/USDT$/i, '');
-      const isTradFi = !!(info && info.subTypes.some(t => /^tradfi$/i.test(t)));
-      let category = 'crypto';
-      if (isTradFi) {
-        category = COMMODITY_COINS.has(coin) ? 'commodity' : 'stock';
-      } else if (COMMODITY_COINS.has(coin)) {
-        category = 'commodity';
-      }
+      const { category, isTradFi } = classifyBinanceMeta(coin, info);
       out.push({
         exchange: 'binance',
         symbol: sym,
@@ -325,6 +435,171 @@
       });
     }
     return out.sort((a, b) => b.vol24hUsd - a.vol24hUsd);
+  }
+
+  function getSafeStorage() {
+    if (typeof window === 'undefined' || root !== window) return null;
+    try {
+      return window.localStorage || null;
+    } catch {
+      return null;
+    }
+  }
+
+  // ---- 紧凑本地元数据缓存（把 600KB~1.2MB 合约表压缩至 ~15KB，12h 有效，秒开不卡顿） ----
+  function loadPersistedMeta(exchange) {
+    if (exchange !== 'okx' && exchange !== 'binance') return null;
+    if (metaCache[exchange] instanceof Map && metaCache[exchange].size > 0) return metaCache[exchange];
+    try {
+      const ls = getSafeStorage();
+      if (!ls) return null;
+      const raw = ls.getItem(`${META_LS_PREFIX}${exchange}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !Number.isFinite(parsed.ts) || Date.now() - parsed.ts > META_TTL_MS || !Array.isArray(parsed.entries)) {
+        return null;
+      }
+      const map = new Map();
+      if (exchange === 'okx') {
+        for (const e of parsed.entries) {
+          if (!Array.isArray(e) || !e[0]) continue;
+          map.set(e[0], { instCategory: String(e[1] || '1'), maxLeverage: Number(e[2]) || 100, state: String(e[3] || 'live') });
+        }
+      } else {
+        for (const e of parsed.entries) {
+          if (!Array.isArray(e) || !e[0]) continue;
+          map.set(e[0], {
+            status: String(e[1] || 'TRADING'),
+            contractType: String(e[2] || ''),
+            underlyingType: String(e[3] || ''),
+            isTradFi: !!e[4],
+            subTypes: e[4] ? ['TradFi'] : [],
+          });
+        }
+      }
+      if (map.size > 0) {
+        metaCache[exchange] = map;
+        return map;
+      }
+    } catch {}
+    return null;
+  }
+
+  function savePersistedMeta(exchange, map) {
+    if (!(map instanceof Map) || map.size === 0) return;
+    try {
+      const ls = getSafeStorage();
+      if (!ls) return;
+      const entries = [];
+      if (exchange === 'okx') {
+        for (const [sym, v] of map.entries()) {
+          if (!sym.endsWith('-USDT-SWAP')) continue;
+          entries.push([sym, v.instCategory, v.maxLeverage, v.state]);
+        }
+      } else if (exchange === 'binance') {
+        for (const [sym, v] of map.entries()) {
+          if (!sym.endsWith('USDT') || sym.includes('_')) continue;
+          entries.push([sym, v.status, v.contractType || '', v.underlyingType || '', v.isTradFi ? 1 : 0]);
+        }
+      }
+      ls.setItem(`${META_LS_PREFIX}${exchange}`, JSON.stringify({ ts: Date.now(), entries }));
+    } catch {}
+  }
+
+  function hasFreshMeta(exchange) {
+    if (exchange === 'hyperliquid') return true;
+    return !!(metaCache[exchange] instanceof Map && metaCache[exchange].size > 0) || !!loadPersistedMeta(exchange);
+  }
+
+  function applyCachedMeta(exchange, list) {
+    if (!Array.isArray(list) || !list.length) return list || [];
+    const map = metaCache[exchange] || loadPersistedMeta(exchange);
+    if (!(map instanceof Map) || map.size === 0) return list;
+    const out = [];
+    if (exchange === 'okx') {
+      for (const m of list) {
+        const meta = map.get(m.symbol);
+        if (meta && meta.state && meta.state !== 'live') continue;
+        let category = m.category;
+        if (meta) {
+          if (meta.instCategory === '3') category = 'stock';
+          else if (meta.instCategory === '4') category = 'commodity';
+          else category = 'crypto';
+        }
+        out.push({
+          ...m,
+          category,
+          maxLeverage: meta?.maxLeverage || m.maxLeverage,
+        });
+      }
+      return out;
+    }
+    if (exchange === 'binance') {
+      for (const m of list) {
+        const info = map.get(m.symbol);
+        if (info && info.status !== 'TRADING') continue;
+        const { category, isTradFi } = classifyBinanceMeta(m.coin, info);
+        out.push({
+          ...m,
+          category,
+          maxLeverage: isTradFi ? 50 : 125,
+        });
+      }
+      return out;
+    }
+    return list;
+  }
+
+  function startMetaHydration(exchange, opts = {}) {
+    if (exchange !== 'okx' && exchange !== 'binance') return Promise.resolve(null);
+    const cached = loadPersistedMeta(exchange);
+    if (cached) return Promise.resolve(cached);
+    if (typeof opts.onMetaHydrated === 'function') metaListeners[exchange].add(opts.onMetaHydrated);
+    if (metaInFlight[exchange]) return metaInFlight[exchange];
+
+    const ep = exchange === 'okx' ? '/api/v5/public/instruments?instType=SWAP' : '/fapi/v1/exchangeInfo';
+    const metaOpts = { ...opts, timeoutMs: Math.max(25000, Number(opts.timeoutMs) || 0) };
+    const p = requestExchangeJson(exchange, ep, metaOpts)
+      .then(raw => {
+        const map = exchange === 'okx' ? buildOkxInstMap(raw) : buildBinanceInfoMap(raw);
+        if (map.size > 0) {
+          metaCache[exchange] = map;
+          savePersistedMeta(exchange, map);
+          const listeners = [...metaListeners[exchange]];
+          metaListeners[exchange].clear();
+          for (const fn of listeners) {
+            try { fn(exchange, map); } catch {}
+          }
+          return map;
+        }
+        metaListeners[exchange].clear();
+        return null;
+      })
+      .catch(() => {
+        metaListeners[exchange].clear();
+        return null;
+      })
+      .finally(() => {
+        if (metaInFlight[exchange] === p) metaInFlight[exchange] = null;
+      });
+    metaInFlight[exchange] = p;
+    return p;
+  }
+
+  function waitWithGrace(promise, graceMs) {
+    if (!promise) return Promise.resolve(null);
+    const ms = Number.isFinite(Number(graceMs)) ? Math.max(0, Number(graceMs)) : 1200;
+    if (ms === 0) return Promise.resolve(null);
+    return new Promise(resolve => {
+      let settled = false;
+      const tm = setTimeout(() => {
+        if (!settled) { settled = true; resolve(null); }
+      }, ms);
+      promise.then(
+        val => { if (!settled) { settled = true; clearTimeout(tm); resolve(val); } },
+        () => { if (!settled) { settled = true; clearTimeout(tm); resolve(null); } }
+      );
+    });
   }
 
   function normalizeBinanceCandles(raw) {
@@ -380,36 +655,18 @@
       return merged.sort((a, b) => b.vol24hUsd - a.vol24hUsd);
     }
     if (exchange === 'okx') {
-      const instPromise = metaCache.okx
-        ? Promise.resolve(metaCache.okx)
-        : requestExchangeJson('okx', '/api/v5/public/instruments?instType=SWAP', opts)
-            .then(raw => {
-              const map = buildOkxInstMap(raw);
-              if (map.size > 0) metaCache.okx = map;
-              return map;
-            })
-            .catch(() => null);
-      const [raw, instMap] = await Promise.all([
-        requestExchangeJson('okx', '/api/v5/market/tickers?instType=SWAP', opts),
-        instPromise,
-      ]);
+      const instPromise = startMetaHydration('okx', opts);
+      const raw = await requestExchangeJson('okx', '/api/v5/market/tickers?instType=SWAP', opts);
+      const instMap = metaCache.okx || await waitWithGrace(instPromise, opts.metaWaitMs ?? 1200);
       return normalizeOkxMarkets(raw, instMap);
     }
     if (exchange === 'binance') {
-      const infoPromise = metaCache.binance
-        ? Promise.resolve(metaCache.binance)
-        : requestExchangeJson('binance', '/fapi/v1/exchangeInfo', opts)
-            .then(raw => {
-              const map = buildBinanceInfoMap(raw);
-              if (map.size > 0) metaCache.binance = map;
-              return map;
-            })
-            .catch(() => null);
-      const [tk, pm, infoMap] = await Promise.all([
+      const infoPromise = startMetaHydration('binance', opts);
+      const [tk, pm] = await Promise.all([
         requestExchangeJson('binance', '/fapi/v1/ticker/24hr', opts),
         requestExchangeJson('binance', '/fapi/v1/premiumIndex', opts).catch(() => []),
-        infoPromise,
       ]);
+      const infoMap = metaCache.binance || await waitWithGrace(infoPromise, opts.metaWaitMs ?? 1200);
       return normalizeBinanceMarkets(tk, pm, infoMap);
     }
     return [];
@@ -985,16 +1242,29 @@
     preferredHosts.binance = EXCHANGE_HOSTS.binance[0];
     metaCache.okx = null;
     metaCache.binance = null;
+    metaInFlight.okx = null;
+    metaInFlight.binance = null;
+    metaListeners.okx.clear();
+    metaListeners.binance.clear();
+    try {
+      const ls = getSafeStorage();
+      ls?.removeItem?.(`${META_LS_PREFIX}okx`);
+      ls?.removeItem?.(`${META_LS_PREFIX}binance`);
+    } catch {}
   }
 
   const api = {
     TF_LIST,
     TF_SEC,
     EXCHANGE_HOSTS,
+    KNOWN_STOCK_COINS,
+    COMMODITY_COINS,
     normalizeSymbol,
     buildUrl,
     buildOkxInstMap,
     buildBinanceInfoMap,
+    hasFreshMeta,
+    applyCachedMeta,
     resetRuntimeCaches,
     normalizeHlMarkets,
     normalizeHlCandles,

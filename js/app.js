@@ -9,6 +9,7 @@
   const ChartMod = window.PerpChart;
   const M = window.PerpMotion;
 
+  const APP_BUILD_REV = '20261130-7';
   const TAB_ORDER = ['markets', 'trade', 'positions', 'review'];
   const SUBTAB_ORDER = ['stats', 'trades', 'funding', 'settings'];
 
@@ -36,10 +37,12 @@
   let liveFeed = null;
 
   const marketCatalog = { hyperliquid: [], okx: [], binance: [] };
+  const marketLoading = { hyperliquid: false, okx: false, binance: false };
   const marketErrors = { hyperliquid: '', okx: '', binance: '' };
   const marketErrCodes = { hyperliquid: '', okx: '', binance: '' };
   const wsStatus = { hyperliquid: 'idle', okx: 'idle', binance: 'idle' };
   const priceMap = Object.create(null); // "ex|SYM" -> { lastPx, lastTs, markPx, markTs, fundingRate, nextFundingTime, chg24hPct, ts }
+  let swRegistration = null;
 
   let activeCandles = [];
   let activeCandlesMeta = { exchange: '', symbol: '', tf: '', loaded: false };
@@ -346,6 +349,7 @@
     if (hit) return hit.symbol;
     if (targetEx === 'okx') return `${raw}-USDT-SWAP`;
     if (targetEx === 'binance') return `${raw}USDT`;
+    if (targetEx === 'hyperliquid' && Hub.KNOWN_STOCK_COINS?.has(raw)) return `xyz:${raw}`;
     return raw;
   }
 
@@ -555,7 +559,8 @@
   }
 
   // ---- Tab 1: 行情列表（骨架屏 + 静默轮询不闪空 + Keyed 跳价 patch + 持仓标 + 451 一键切源） ----
-  function renderMarketSkeleton() {
+  function renderMarketSkeleton(exchange = marketExchangeTab) {
+    const exName = C.EXCHANGES[exchange]?.name || exchange;
     const rows = Array.from({ length: 8 }, () => `
       <div class="skeleton-row" aria-hidden="true">
         <div class="skel-bar" style="width:72%"></div>
@@ -563,32 +568,43 @@
         <div class="skel-bar" style="width:56%;justify-self:end"></div>
       </div>
     `).join('');
-    $('marketList').innerHTML = rows;
+    $('marketList').innerHTML = `<div class="market-loading-note">正在加载 ${escHtml(exName)} 永续与美股行情…</div>${rows}`;
   }
 
   async function ensureMarketsLoaded(exchange, opts = {}) {
     const force = typeof opts === 'boolean' ? opts : !!opts.force;
-    const silent = typeof opts === 'object' && !!opts.silent;
+    let silent = typeof opts === 'object' && !!opts.silent;
     const hasCached = (marketCatalog[exchange]?.length || 0) > 0;
-    if (!force && hasCached) {
+    const needsMetaRetry = hasCached && typeof Hub.hasFreshMeta === 'function' && !Hub.hasFreshMeta(exchange);
+    if (!force && hasCached && !needsMetaRetry) {
       if (ui.tab === 'markets' && marketExchangeTab === exchange) renderMarketList();
       return;
     }
+    if (!force && needsMetaRetry) silent = true;
 
     const seq = (marketFetchSeq[exchange] || 0) + 1;
     marketFetchSeq[exchange] = seq;
+    marketLoading[exchange] = true;
     marketErrors[exchange] = '';
     marketErrCodes[exchange] = '';
 
     const refreshIco = $('btnRefreshMarkets')?.querySelector('.refresh-ico');
     if (!silent && ui.tab === 'markets' && marketExchangeTab === exchange) {
       refreshIco?.classList.add('spinning');
-      if (!hasCached) renderMarketSkeleton();
+      if (!hasCached) renderMarketSkeleton(exchange);
     }
 
     try {
-      const list = await Hub.fetchMarkets(exchange, apiOpts());
+      const list = await Hub.fetchMarkets(exchange, {
+        ...apiOpts(),
+        onMetaHydrated: ex => {
+          if (!marketCatalog[ex]?.length || typeof Hub.applyCachedMeta !== 'function') return;
+          marketCatalog[ex] = Hub.applyCachedMeta(ex, marketCatalog[ex]);
+          if (ui.tab === 'markets' && marketExchangeTab === ex) renderMarketList();
+        },
+      });
       if (marketFetchSeq[exchange] !== seq) return;
+      marketLoading[exchange] = false;
       marketCatalog[exchange] = list;
       const heldSyms = new Set(state.positions.filter(p => p.exchange === exchange).map(p => p.symbol));
       const now = Date.now();
@@ -623,13 +639,17 @@
       }
     } catch (err) {
       if (marketFetchSeq[exchange] !== seq) return;
+      marketLoading[exchange] = false;
       marketErrCodes[exchange] = err?.code || 'ERR';
       marketErrors[exchange] = err?.code === 'GEO_BLOCKED_451'
         ? '当前网络地区无法直连 Binance 期货接口（HTTP 451）。'
         : `行情加载失败：${err?.message || '请检查网络连接'}`;
       if (ui.tab === 'markets' && marketExchangeTab === exchange) renderMarketList();
     } finally {
-      if (marketFetchSeq[exchange] === seq) refreshIco?.classList.remove('spinning');
+      if (marketFetchSeq[exchange] === seq) {
+        marketLoading[exchange] = false;
+        refreshIco?.classList.remove('spinning');
+      }
     }
   }
 
@@ -670,6 +690,7 @@
     }
 
     const raw = marketCatalog[marketExchangeTab] || [];
+    const isLoading = !!marketLoading[marketExchangeTab] && !raw.length;
     const catCounts = { all: raw.length, crypto: 0, stock: 0, commodity: 0 };
     for (const m of raw) {
       const cat = m.category || 'crypto';
@@ -686,6 +707,11 @@
       const cnt = catCounts[c] || 0;
       btn.textContent = raw.length > 0 && c !== 'all' ? `${catLabels[c]} ${cnt}` : catLabels[c];
     });
+
+    if (isLoading) {
+      renderMarketSkeleton(marketExchangeTab);
+      return;
+    }
 
     const qTrim = qRaw.trim();
     const q = qTrim.toUpperCase();
@@ -1680,13 +1706,19 @@
       </div>
 
       <div class="card">
-        <div class="card-title"><span>数据与同步</span></div>
+        <div class="card-title">
+          <span>数据与同步</span>
+          <span class="num muted" style="font-size:11px">版本 ${APP_BUILD_REV}</span>
+        </div>
         <div class="btn-row">
           <button type="button" class="action-btn" id="btnExportCsvSet">导出成交表格</button>
           <button type="button" class="action-btn" id="btnExportJsonSet">导出备份</button>
           <button type="button" class="action-btn" id="btnImportJsonSet">导入恢复</button>
         </div>
-        <button type="button" class="action-btn" id="btnManualReconcile">立即同步最新行情与资金费</button>
+        <div class="btn-row">
+          <button type="button" class="action-btn" id="btnManualReconcile">同步最新行情与资金费</button>
+          <button type="button" class="action-btn" id="btnForceReloadApp" style="flex:0 0 auto;padding:0 12px">检查更新</button>
+        </div>
       </div>
 
       <div class="disclosure-card">
@@ -1871,6 +1903,16 @@
       if (!res.triggered && !res.fundingCount) {
         showToast('所有持仓已与最新实盘行情对齐', { tone: 'ok' });
       }
+    });
+    $('btnForceReloadApp')?.addEventListener('click', async () => {
+      showToast('正在刷新合约缓存与检查新版…', { tone: 'info' });
+      try { Hub.resetRuntimeCaches?.(); } catch {}
+      try {
+        if (swRegistration?.update) await swRegistration.update();
+      } catch {}
+      setTimeout(() => {
+        try { location.reload(); } catch {}
+      }, 350);
     });
   }
 
@@ -3886,6 +3928,7 @@
         markPositionsNeedOfflineReconcile(15_000);
         reconcileAllPositions(false);
         syncSubscriptions();
+        swRegistration?.update?.().catch(() => {});
       } else {
         flushPendingSettingsSave();
         Persist.saveState(state);
@@ -3976,7 +4019,21 @@
     }, 10_000);
 
     if ('serviceWorker' in navigator && !location.protocol.startsWith('file')) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      const hadController = !!navigator.serviceWorker.controller;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadController) return;
+        try {
+          if (sessionStorage.getItem('perpsim_sw_reloaded') === APP_BUILD_REV) return;
+          sessionStorage.setItem('perpsim_sw_reloaded', APP_BUILD_REV);
+        } catch {}
+        location.reload();
+      });
+      navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
+        .then(reg => {
+          swRegistration = reg;
+          reg.update?.().catch(() => {});
+        })
+        .catch(() => {});
     }
   }
 

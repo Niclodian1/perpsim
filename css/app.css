@@ -669,6 +669,12 @@ button:active:not(:disabled) {
 }
 
 /* 骨架屏扫光（纯 GPU transform） */
+.market-loading-note {
+  padding: 10px 14px 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  text-align: center;
+}
 .skeleton-row {
   display: grid;
   grid-template-columns: 1.28fr 1fr 0.82fr;
