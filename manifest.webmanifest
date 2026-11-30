@@ -1,0 +1,16 @@
+{
+  "name": "永续模拟 · PerpSim",
+  "short_name": "永续模拟",
+  "description": "Hyperliquid / OKX / Binance 实盘永续合约行情模拟交易终端（以损定仓、资金费率补算、一键推保本、开单逻辑复盘）",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090d14",
+  "theme_color": "#090d14",
+  "lang": "zh-CN",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

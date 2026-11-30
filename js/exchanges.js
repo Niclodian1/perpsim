@@ -1,0 +1,829 @@
+// apps/perpsim-mobile/js/exchanges.js
+// 三大永续合约交易所统一行情适配器（Hyperliquid / OKX / Binance Futures）
+// 特性:
+//   - 统一公开 REST（合约列表 / K线 / 历史资金费率 / 离屏补算 K 线自动选粒度）
+//   - 统一公开 WebSocket（实时跳价 / 标记价 / 实时K线 / 资金费率 + 心跳 + 指数退避重连）
+//   - 支持可选代理 URL（空=浏览器直连，填 Cloudflare Worker URL 自动转发），Binance 451 友好提示
+(function (root) {
+  'use strict';
+
+  const TF_LIST = ['15m', '1H', '4H', '1D', '1W'];
+  const TF_SEC = {
+    '1m': 60, '5m': 300, '15m': 900, '1H': 3600, '4H': 14400, '1D': 86400, '1W': 604800,
+  };
+
+  const HL_TF = { '1m': '1m', '5m': '5m', '15m': '15m', '1H': '1h', '4H': '4h', '1D': '1d', '1W': '1w' };
+  const OKX_TF = { '1m': '1m', '5m': '5m', '15m': '15m', '1H': '1H', '4H': '4H', '1D': '1D', '1W': '1W' };
+  const BN_TF = { '1m': '1m', '5m': '5m', '15m': '15m', '1H': '1h', '4H': '4h', '1D': '1d', '1W': '1w' };
+
+  function makeExchangeError(code, exchange, message, status = 0) {
+    const err = new Error(message);
+    err.code = code;
+    err.exchange = exchange;
+    err.status = status;
+    return err;
+  }
+
+  function buildUrl(targetUrl, proxyBaseUrl) {
+    const p = String(proxyBaseUrl || '').trim();
+    if (!p) return targetUrl;
+    if (/[?&](url|target)=$/i.test(p)) return `${p}${encodeURIComponent(targetUrl)}`;
+    return `${p.replace(/\/+$/, '')}/?url=${encodeURIComponent(targetUrl)}`;
+  }
+
+  async function requestJson(targetUrl, opts = {}) {
+    const fetchFn = opts.fetchFn || root.fetch;
+    if (typeof fetchFn !== 'function') throw makeExchangeError('NO_FETCH', opts.exchange || '', '当前环境不支持 fetch');
+    const url = buildUrl(targetUrl, opts.proxyBaseUrl);
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), opts.timeoutMs || 12000) : null;
+    try {
+      const res = await fetchFn(url, {
+        method: opts.method || 'GET',
+        headers: opts.headers || (opts.body ? { 'Content-Type': 'application/json' } : undefined),
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        signal: ctrl?.signal,
+      });
+      if (res.status === 451) {
+        throw makeExchangeError(
+          'GEO_BLOCKED_451',
+          opts.exchange || '',
+          `${opts.exchange === 'binance' ? 'Binance Futures' : (opts.exchange || '交易所')} 返回 HTTP 451（当前网络节点受地区限制）。请切换非美区节点、在设置中配置行情代理，或先切到 Hyperliquid / OKX。`,
+          451
+        );
+      }
+      if (res.status === 429) {
+        throw makeExchangeError('RATE_LIMIT', opts.exchange || '', '行情接口请求频繁（429），请稍候几秒重试', 429);
+      }
+      if (!res.ok) {
+        throw makeExchangeError('HTTP_ERROR', opts.exchange || '', `行情接口返回 HTTP ${res.status}`, res.status);
+      }
+      return await res.json();
+    } catch (e) {
+      if (e && e.code) throw e;
+      if (e && e.name === 'AbortError') {
+        throw makeExchangeError('TIMEOUT', opts.exchange || '', '行情请求超时，请检查网络连接或切换代理节点');
+      }
+      throw makeExchangeError('NETWORK_OR_CORS', opts.exchange || '', `网络无法直连 ${opts.exchange || '交易所'}（请检查网络/代理节点，或改选 Hyperliquid / OKX）`);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  // ---- K线归一化与严格升序去重 ----
+  function dedupeSortCandles(rows) {
+    const map = new Map();
+    for (const r of rows) {
+      if (!r) continue;
+      const t = Number(r.time);
+      const o = Number(r.open), h = Number(r.high), l = Number(r.low), c = Number(r.close);
+      const v = Number.isFinite(Number(r.volume)) && Number(r.volume) >= 0 ? Number(r.volume) : 0;
+      if (!Number.isFinite(t) || !(o > 0 && h > 0 && l > 0 && c > 0) || h < l) continue;
+      const hi = Math.max(h, o, c);
+      const lo = Math.min(l, o, c);
+      map.set(t, { time: t, open: o, high: hi, low: lo, close: c, volume: v });
+    }
+    return [...map.values()].sort((a, b) => a.time - b.time);
+  }
+
+  // ---- 1. Hyperliquid 适配器 ----
+  function normalizeHlMarkets(raw) {
+    if (!Array.isArray(raw) || raw.length < 2) return [];
+    const uni = Array.isArray(raw[0]?.universe) ? raw[0].universe : [];
+    const ctxs = Array.isArray(raw[1]) ? raw[1] : [];
+    const out = [];
+    for (let i = 0; i < Math.min(uni.length, ctxs.length); i++) {
+      const u = uni[i], c = ctxs[i];
+      if (!u || !u.name || u.isDelisted) continue;
+      const markPx = Number(c?.markPx);
+      const midPx = Number(c?.midPx) || markPx;
+      const prevPx = Number(c?.prevDayPx) || markPx;
+      if (!(markPx > 0)) continue;
+      const chgPct = prevPx > 0 ? ((markPx - prevPx) / prevPx) * 100 : 0;
+      out.push({
+        exchange: 'hyperliquid',
+        symbol: String(u.name).toUpperCase(),
+        coin: String(u.name).toUpperCase(),
+        lastPx: midPx,
+        markPx,
+        chg24hPct: Number.isFinite(chgPct) ? +chgPct.toFixed(2) : 0,
+        vol24hUsd: Number(c?.dayNtlVlm) || 0,
+        fundingRate: Number.isFinite(Number(c?.funding)) ? Number(c.funding) : null,
+        fundingHours: 1,
+        maxLeverage: Number(u.maxLeverage) || 20,
+      });
+    }
+    return out.sort((a, b) => b.vol24hUsd - a.vol24hUsd);
+  }
+
+  function normalizeHlCandles(raw) {
+    if (!Array.isArray(raw)) return [];
+    return dedupeSortCandles(raw.map(x => ({
+      time: Math.floor(Number(x.t) / 1000),
+      open: Number(x.o), high: Number(x.h), low: Number(x.l), close: Number(x.c), volume: Number(x.v),
+    })));
+  }
+
+  function normalizeHlFunding(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map(x => ({ timeMs: Number(x.time), rate: Number(x.fundingRate) }))
+      .filter(x => Number.isFinite(x.timeMs) && Number.isFinite(x.rate))
+      .sort((a, b) => a.timeMs - b.timeMs);
+  }
+
+  // ---- 2. OKX USDT-SWAP 适配器 ----
+  function normalizeOkxMarkets(raw) {
+    const arr = Array.isArray(raw?.data) ? raw.data : [];
+    const out = [];
+    for (const x of arr) {
+      if (!x || !String(x.instId || '').endsWith('-USDT-SWAP')) continue;
+      const lastPx = Number(x.last);
+      const open24h = Number(x.open24h) || lastPx;
+      if (!(lastPx > 0)) continue;
+      const chgPct = open24h > 0 ? ((lastPx - open24h) / open24h) * 100 : 0;
+      const volCcy = Number(x.volCcy24h) || 0;
+      out.push({
+        exchange: 'okx',
+        symbol: String(x.instId).toUpperCase(),
+        coin: String(x.instId).toUpperCase().replace(/-USDT-SWAP$/i, ''),
+        lastPx,
+        markPx: lastPx,
+        chg24hPct: Number.isFinite(chgPct) ? +chgPct.toFixed(2) : 0,
+        vol24hUsd: volCcy * lastPx,
+        fundingRate: null,
+        fundingHours: 8,
+        maxLeverage: 100,
+      });
+    }
+    return out.sort((a, b) => b.vol24hUsd - a.vol24hUsd);
+  }
+
+  function normalizeOkxCandles(raw) {
+    const arr = Array.isArray(raw?.data) ? raw.data : (Array.isArray(raw) ? raw : []);
+    return dedupeSortCandles(arr.map(row => ({
+      time: Math.floor(Number(row[0]) / 1000),
+      open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]),
+      volume: Number(row[7] ?? row[5] ?? 0),
+    })));
+  }
+
+  function normalizeOkxFunding(raw) {
+    const arr = Array.isArray(raw?.data) ? raw.data : [];
+    return arr
+      .map(x => ({
+        timeMs: Number(x.fundingTime),
+        rate: Number(x.realizedRate ?? x.fundingRate),
+      }))
+      .filter(x => Number.isFinite(x.timeMs) && Number.isFinite(x.rate))
+      .sort((a, b) => a.timeMs - b.timeMs);
+  }
+
+  // ---- 3. Binance USDS-M Futures 适配器 ----
+  function normalizeBinanceMarkets(tickersRaw, premRaw) {
+    const tArr = Array.isArray(tickersRaw) ? tickersRaw : [];
+    const pMap = new Map();
+    if (Array.isArray(premRaw)) {
+      for (const p of premRaw) if (p?.symbol) pMap.set(String(p.symbol).toUpperCase(), p);
+    }
+    const out = [];
+    for (const x of tArr) {
+      const sym = String(x?.symbol || '').toUpperCase();
+      if (!sym.endsWith('USDT') || sym.includes('_')) continue;
+      const lastPx = Number(x.lastPrice);
+      if (!(lastPx > 0)) continue;
+      const prem = pMap.get(sym);
+      out.push({
+        exchange: 'binance',
+        symbol: sym,
+        coin: sym.replace(/USDT$/i, ''),
+        lastPx,
+        markPx: Number(prem?.markPrice) || lastPx,
+        chg24hPct: Number.isFinite(Number(x.priceChangePercent)) ? +Number(x.priceChangePercent).toFixed(2) : 0,
+        vol24hUsd: Number(x.quoteVolume) || 0,
+        fundingRate: prem && Number.isFinite(Number(prem.lastFundingRate)) ? Number(prem.lastFundingRate) : null,
+        nextFundingTime: prem && Number.isFinite(Number(prem.nextFundingTime)) ? Number(prem.nextFundingTime) : null,
+        fundingHours: 8,
+        maxLeverage: 125,
+      });
+    }
+    return out.sort((a, b) => b.vol24hUsd - a.vol24hUsd);
+  }
+
+  function normalizeBinanceCandles(raw) {
+    if (!Array.isArray(raw)) return [];
+    return dedupeSortCandles(raw.map(row => ({
+      time: Math.floor(Number(row[0]) / 1000),
+      open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]),
+      volume: Number(row[5] ?? 0),
+    })));
+  }
+
+  function dedupeSortFunding(rows) {
+    const map = new Map();
+    for (const r of rows || []) {
+      const t = Number(r?.timeMs);
+      const rate = Number(r?.rate);
+      if (!Number.isFinite(t) || !Number.isFinite(rate)) continue;
+      const markPx = Number(r?.markPx) > 0 ? Number(r.markPx) : undefined;
+      map.set(t, markPx ? { timeMs: t, rate, markPx } : { timeMs: t, rate });
+    }
+    return [...map.values()].sort((a, b) => a.timeMs - b.timeMs);
+  }
+
+  function normalizeBinanceFunding(raw) {
+    if (!Array.isArray(raw)) return [];
+    return dedupeSortFunding(raw.map(x => ({
+      timeMs: Number(x.fundingTime),
+      rate: Number(x.fundingRate),
+      markPx: Number(x.markPrice) > 0 ? Number(x.markPrice) : undefined,
+    })));
+  }
+
+  // ---- 统一 REST 调用 ----
+  async function fetchMarkets(exchange, opts = {}) {
+    if (exchange === 'hyperliquid') {
+      const raw = await requestJson('https://api.hyperliquid.xyz/info', {
+        ...opts, exchange, method: 'POST', body: { type: 'metaAndAssetCtxs' },
+      });
+      return normalizeHlMarkets(raw);
+    }
+    if (exchange === 'okx') {
+      const raw = await requestJson('https://www.okx.com/api/v5/market/tickers?instType=SWAP', { ...opts, exchange });
+      return normalizeOkxMarkets(raw);
+    }
+    if (exchange === 'binance') {
+      const [tk, pm] = await Promise.all([
+        requestJson('https://fapi.binance.com/fapi/v1/ticker/24hr', { ...opts, exchange }),
+        requestJson('https://fapi.binance.com/fapi/v1/premiumIndex', { ...opts, exchange }).catch(() => []),
+      ]);
+      return normalizeBinanceMarkets(tk, pm);
+    }
+    return [];
+  }
+
+  async function fetchCurrentFunding(exchange, symbol, opts = {}) {
+    if (exchange === 'okx') {
+      const raw = await requestJson(`https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(symbol)}`, { ...opts, exchange });
+      const d = raw?.data?.[0];
+      if (!d) return null;
+      return {
+        rate: Number(d.fundingRate),
+        nextFundingTime: Number(d.fundingTime) || null,
+        fundingHours: 8,
+      };
+    }
+    if (exchange === 'binance') {
+      const raw = await requestJson(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`, { ...opts, exchange });
+      if (!raw) return null;
+      return {
+        rate: Number(raw.lastFundingRate),
+        markPx: Number(raw.markPrice) || null,
+        nextFundingTime: Number(raw.nextFundingTime) || null,
+        fundingHours: 8,
+      };
+    }
+    if (exchange === 'hyperliquid') {
+      const list = await fetchMarkets('hyperliquid', opts);
+      const hit = list.find(x => x.symbol === String(symbol).toUpperCase());
+      if (!hit) return null;
+      const now = Date.now();
+      const nextHour = Math.ceil(now / 3600_000) * 3600_000;
+      return { rate: hit.fundingRate, markPx: hit.markPx, nextFundingTime: nextHour, fundingHours: 1 };
+    }
+    return null;
+  }
+
+  async function fetchOkxCandleSeries(symbol, tf, startMs, endMs, stepMs, opts = {}, isMark = false) {
+    const bar = OKX_TF[tf] || '1H';
+    const all = [];
+    let after = opts.endMs ? (endMs + stepMs) : null;
+    const maxPages = Math.min(20, Math.max(1, Number(opts.maxPages) || Math.ceil((Math.max(1, endMs - startMs) / stepMs) / 95) + 2));
+    const latestEp = isMark ? '/api/v5/market/mark-price-candles' : '/api/v5/market/candles';
+    const histEp = isMark ? '/api/v5/market/history-mark-price-candles' : '/api/v5/market/history-candles';
+    let prevOldest = Infinity;
+
+    for (let p = 0; p < maxPages; p++) {
+      const ep = (p === 0 && !after) ? latestEp : histEp;
+      const q = new URLSearchParams({ instId: symbol, bar, limit: '100' });
+      if (after != null) q.set('after', String(Math.floor(after)));
+      const raw = await requestJson(`https://www.okx.com${ep}?${q.toString()}`, { ...opts, exchange: 'okx' });
+      const batch = Array.isArray(raw?.data) ? raw.data : [];
+      if (!batch.length) break;
+      all.push(...batch);
+      const oldestMs = Number(batch[batch.length - 1][0]);
+      if (!Number.isFinite(oldestMs) || oldestMs >= prevOldest || oldestMs <= startMs) break;
+      prevOldest = oldestMs;
+      after = oldestMs;
+    }
+    return normalizeOkxCandles(all).filter(c => c.time * 1000 >= startMs - stepMs && c.time * 1000 <= endMs + stepMs);
+  }
+
+  async function fetchBinanceCandleSeries(symbol, tf, startMs, endMs, stepMs, opts = {}, isMark = false) {
+    const interval = BN_TF[tf] || '1h';
+    const ep = isMark ? '/fapi/v1/markPriceKlines' : '/fapi/v1/klines';
+    const pageLimit = Math.min(1000, Math.max(20, Number(opts.pageLimit) || 1000));
+    const maxPages = Math.min(10, Math.max(1, Number(opts.maxPages) || 6));
+    const bars = [];
+    let cursor = Math.max(0, Math.floor(startMs));
+    let prevLastMs = -1;
+
+    for (let page = 0; page < maxPages && cursor <= endMs; page++) {
+      const q = new URLSearchParams({
+        symbol, interval,
+        startTime: String(cursor),
+        endTime: String(Math.floor(endMs)),
+        limit: String(pageLimit),
+      });
+      const raw = await requestJson(`https://fapi.binance.com${ep}?${q.toString()}`, { ...opts, exchange: 'binance' });
+      const batch = normalizeBinanceCandles(raw);
+      if (!batch.length) break;
+      bars.push(...batch);
+      const lastMs = batch[batch.length - 1].time * 1000;
+      if (lastMs <= prevLastMs || lastMs + stepMs > endMs) break;
+      prevLastMs = lastMs;
+      cursor = lastMs + stepMs;
+    }
+    return dedupeSortCandles(bars).filter(c => c.time * 1000 >= startMs - stepMs && c.time * 1000 <= endMs + stepMs);
+  }
+
+  async function fetchCandles(exchange, symbol, tf = '1H', opts = {}) {
+    const limit = Math.min(1500, Math.max(20, Number(opts.limit) || 300));
+    const endMs = Number.isFinite(Number(opts.endMs)) ? Number(opts.endMs) : Date.now();
+    const stepMs = (TF_SEC[tf] || 3600) * 1000;
+    const startMs = Number.isFinite(Number(opts.startMs)) ? Number(opts.startMs) : (endMs - limit * stepMs);
+
+    if (exchange === 'hyperliquid') {
+      const interval = HL_TF[tf] || '1h';
+      const bars = [];
+      let cursor = Math.max(0, Math.floor(startMs));
+      let prevLastMs = -1;
+      for (let page = 0; page < 4 && cursor <= endMs; page++) {
+        const raw = await requestJson('https://api.hyperliquid.xyz/info', {
+          ...opts, exchange, method: 'POST',
+          body: { type: 'candleSnapshot', req: { coin: symbol, interval, startTime: cursor, endTime: Math.floor(endMs) } },
+        });
+        const batch = normalizeHlCandles(raw);
+        if (!batch.length) break;
+        bars.push(...batch);
+        const lastMs = batch[batch.length - 1].time * 1000;
+        if (lastMs <= prevLastMs || lastMs + stepMs > endMs) break;
+        prevLastMs = lastMs;
+        cursor = lastMs + stepMs;
+      }
+      return dedupeSortCandles(bars).filter(c => c.time * 1000 >= startMs - stepMs && c.time * 1000 <= endMs + stepMs);
+    }
+
+    if (exchange === 'okx') {
+      return fetchOkxCandleSeries(symbol, tf, startMs, endMs, stepMs, opts, false);
+    }
+
+    if (exchange === 'binance') {
+      return fetchBinanceCandleSeries(symbol, tf, startMs, endMs, stepMs, { ...opts, pageLimit: Math.min(1000, limit) }, false);
+    }
+    return [];
+  }
+
+  // 历史标记价 K 线（OKX / Binance 官方接口；Hyperliquid 暂无独立标记价 K 线则返回 null）
+  async function fetchMarkCandles(exchange, symbol, tf = '1m', opts = {}) {
+    const endMs = Number.isFinite(Number(opts.endMs)) ? Number(opts.endMs) : Date.now();
+    const stepMs = (TF_SEC[tf] || 60) * 1000;
+    const startMs = Number.isFinite(Number(opts.startMs)) ? Number(opts.startMs) : (endMs - 300 * stepMs);
+    if (exchange === 'okx') {
+      return fetchOkxCandleSeries(symbol, tf, startMs, endMs, stepMs, opts, true);
+    }
+    if (exchange === 'binance') {
+      return fetchBinanceCandleSeries(symbol, tf, startMs, endMs, stepMs, opts, true);
+    }
+    return null;
+  }
+
+  // 离屏补算 K 线自动选粒度（<=24h 用 1m，<=5d 用 5m，>5d 用 15m）并按需同步拉取标记价 K 线
+  async function fetchReconcileBars(exchange, symbol, fromMs, toMs = Date.now(), opts = {}) {
+    const spanMs = Math.max(0, toMs - fromMs);
+    let tf = '1m';
+    if (spanMs > 5 * 86400_000) tf = '15m';
+    else if (spanMs > 24 * 3600_000) tf = '5m';
+    const stepMs = TF_SEC[tf] * 1000;
+    const need = Math.min(1600, Math.ceil(spanMs / stepMs) + 3);
+    if (need <= 1) return { tf, stepMs, bars: [], markBars: null };
+
+    const reqOpts = { ...opts, startMs: Math.max(0, fromMs - stepMs), endMs: toMs, limit: need };
+    const [bars, markBars] = await Promise.all([
+      fetchCandles(exchange, symbol, tf, reqOpts),
+      opts.includeMarkBars !== false && (exchange === 'okx' || exchange === 'binance')
+        ? fetchMarkCandles(exchange, symbol, tf, reqOpts).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    return { tf, stepMs, bars, markBars };
+  }
+
+  async function fetchFundingHistory(exchange, symbol, startMs, endMs = Date.now(), opts = {}) {
+    const from = Math.max(0, Math.floor(startMs));
+    const to = Math.floor(endMs);
+    if (exchange === 'hyperliquid') {
+      const all = [];
+      let cursor = from;
+      let prevLast = -1;
+      for (let page = 0; page < 6 && cursor <= to; page++) {
+        const raw = await requestJson('https://api.hyperliquid.xyz/info', {
+          ...opts, exchange, method: 'POST',
+          body: { type: 'fundingHistory', coin: symbol, startTime: cursor, endTime: to },
+        });
+        const batch = normalizeHlFunding(raw);
+        if (!batch.length) break;
+        all.push(...batch);
+        const lastTs = batch[batch.length - 1].timeMs;
+        if (lastTs <= prevLast || batch.length < 450 || lastTs >= to) break;
+        prevLast = lastTs;
+        cursor = lastTs + 1;
+      }
+      return dedupeSortFunding(all).filter(x => x.timeMs >= from && x.timeMs <= to);
+    }
+    if (exchange === 'okx') {
+      const all = [];
+      let after = null;
+      let prevOldest = Infinity;
+      for (let page = 0; page < 10; page++) {
+        const q = new URLSearchParams({ instId: symbol, limit: '100' });
+        if (after != null) q.set('after', String(after));
+        const raw = await requestJson(`https://www.okx.com/api/v5/public/funding-rate-history?${q.toString()}`, { ...opts, exchange });
+        const batch = normalizeOkxFunding(raw);
+        if (!batch.length) break;
+        all.push(...batch);
+        const oldestTs = batch[0].timeMs;
+        if (oldestTs >= prevOldest || oldestTs <= from || batch.length < 100) break;
+        prevOldest = oldestTs;
+        after = oldestTs;
+      }
+      return dedupeSortFunding(all).filter(x => x.timeMs >= from && x.timeMs <= to);
+    }
+    if (exchange === 'binance') {
+      const all = [];
+      let cursor = from;
+      let prevLast = -1;
+      for (let page = 0; page < 10 && cursor <= to; page++) {
+        const q = new URLSearchParams({
+          symbol, startTime: String(cursor), endTime: String(to), limit: '1000',
+        });
+        const raw = await requestJson(`https://fapi.binance.com/fapi/v1/fundingRate?${q.toString()}`, { ...opts, exchange });
+        const batch = normalizeBinanceFunding(raw);
+        if (!batch.length) break;
+        all.push(...batch);
+        const lastTs = batch[batch.length - 1].timeMs;
+        if (lastTs <= prevLast || batch.length < 1000 || lastTs >= to) break;
+        prevLast = lastTs;
+        cursor = lastTs + 1;
+      }
+      return dedupeSortFunding(all).filter(x => x.timeMs >= from && x.timeMs <= to);
+    }
+    return [];
+  }
+
+  // ---- 统一实时 WebSocket 管理器（支持多交易所、OKX 443 public+business 双通道、Binance /market/stream、全持仓标记价订阅） ----
+  class LiveFeedClient {
+    constructor(handlers = {}) {
+      this._h = handlers; // { onTick(exchange, symbol, {lastPx, markPx, fundingRate, chg24hPct, ts}), onCandle(exchange, symbol, tf, bar), onStatus(exchange, status) }
+      this._conns = new Map(); // exchange -> { sockets: Array<{ws, pingTimer, retryTimer, manualClose, confirmed, attempt, kind}> }
+      this._desired = new Map(); // exchange -> { chart: {symbol, tf}|null, watch: Set<string>, held: Set<string>, sig }
+      this._closed = false;
+    }
+
+    setSubscriptions(plan) {
+      // plan: { hyperliquid: { chart: {symbol, tf}|null, watch: ['BTC', ...], held: ['ETH', ...] }, okx: ..., binance: ... }
+      const nextExchanges = new Set(Object.keys(plan || {}));
+      for (const ex of [...this._conns.keys()]) {
+        if (!nextExchanges.has(ex)) this._closeExchange(ex);
+      }
+      for (const ex of nextExchanges) {
+        const p = plan[ex];
+        const watchSet = new Set((p?.watch || []).map(s => String(s).toUpperCase()));
+        const heldSet = new Set((p?.held || []).map(s => String(s).toUpperCase()));
+        for (const h of heldSet) watchSet.add(h);
+        if (p?.chart?.symbol) watchSet.add(String(p.chart.symbol).toUpperCase());
+        const sig = JSON.stringify({ c: p?.chart || null, w: [...watchSet].sort(), h: [...heldSet].sort() });
+        const prev = this._desired.get(ex);
+        if (prev && prev.sig === sig && this._conns.has(ex)) continue;
+        this._desired.set(ex, { chart: p?.chart || null, watch: watchSet, held: heldSet, sig });
+        this._reconnectExchange(ex, 0);
+      }
+    }
+
+    closeAll() {
+      this._closed = true;
+      for (const ex of [...this._conns.keys()]) this._closeExchange(ex);
+    }
+
+    _closeExchange(ex) {
+      const group = this._conns.get(ex);
+      if (!group) return;
+      for (const c of group.sockets) {
+        clearTimeout(c.retryTimer);
+        clearInterval(c.pingTimer);
+        c.manualClose = true;
+        try { c.ws?.close(); } catch {}
+      }
+      this._conns.delete(ex);
+      this._desired.delete(ex);
+    }
+
+    _buildSocketsSpec(ex, spec) {
+      if (ex === 'hyperliquid') {
+        return [{ kind: 'public', url: 'wss://api.hyperliquid.xyz/ws' }];
+      }
+      if (ex === 'okx') {
+        // OKX v5 已迁移至 443 端口：public 承载 tickers/mark-price/funding-rate，business 承载 candle K 线
+        const list = [{ kind: 'public', url: 'wss://ws.okx.com/ws/v5/public' }];
+        if (spec.chart) {
+          list.push({ kind: 'business', url: 'wss://ws.okx.com/ws/v5/business' });
+        }
+        return list;
+      }
+      if (ex === 'binance') {
+        // Binance USDS-M Futures 公共行情组合流迁移至 /market/stream
+        const streams = [];
+        if (spec.chart) {
+          const symL = spec.chart.symbol.toLowerCase();
+          streams.push(`${symL}@kline_${BN_TF[spec.chart.tf] || '1h'}`);
+        }
+        for (const s of spec.watch) {
+          const symL = s.toLowerCase();
+          streams.push(`${symL}@markPrice@1s`);
+          streams.push(`${symL}@miniTicker`);
+        }
+        if (!streams.length) return [];
+        return [{ kind: 'public', url: `wss://fstream.binance.com/market/stream?streams=${streams.slice(0, 60).join('/')}` }];
+      }
+      return [];
+    }
+
+    _reconnectExchange(ex, delayMs = 0) {
+      const prev = this._conns.get(ex);
+      if (prev) {
+        for (const c of prev.sockets) {
+          clearTimeout(c.retryTimer);
+          clearInterval(c.pingTimer);
+          c.manualClose = true;
+          try { c.ws?.close(); } catch {}
+        }
+        this._conns.delete(ex);
+      }
+      if (this._closed || typeof root.WebSocket !== 'function') return;
+      const spec = this._desired.get(ex);
+      if (!spec || (!spec.chart && !spec.watch.size)) return;
+
+      const endpoints = this._buildSocketsSpec(ex, spec);
+      if (!endpoints.length) return;
+
+      const group = { sockets: [] };
+      this._conns.set(ex, group);
+
+      for (const ep of endpoints) {
+        const conn = {
+          kind: ep.kind, url: ep.url, ws: null, manualClose: false,
+          confirmed: false, attempt: 0, retryTimer: null, pingTimer: null,
+        };
+        group.sockets.push(conn);
+
+        const start = () => {
+          if (conn.manualClose || this._closed) return;
+          if (conn.kind === 'public') this._h.onStatus?.(ex, 'connecting');
+          try {
+            const ws = new root.WebSocket(conn.url);
+            conn.ws = ws;
+            conn.confirmed = false;
+            ws.onopen = () => {
+              if (conn.manualClose) { try { ws.close(); } catch {} return; }
+              conn.attempt = 0;
+              this._sendSub(ex, conn.kind, ws, spec);
+              if (ex === 'hyperliquid') {
+                conn.pingTimer = setInterval(() => {
+                  if (ws.readyState === 1) try { ws.send(JSON.stringify({ method: 'ping' })); } catch {}
+                }, 25_000);
+              } else if (ex === 'okx') {
+                conn.pingTimer = setInterval(() => {
+                  if (ws.readyState === 1) try { ws.send('ping'); } catch {}
+                }, 20_000);
+              }
+            };
+            ws.onmessage = ev => {
+              if (conn.manualClose) return;
+              if (ev.data === 'pong') return;
+              try {
+                const parsed = JSON.parse(ev.data);
+                const outcome = this._handleMessage(ex, parsed, spec);
+                if (outcome === 'error') {
+                  if (conn.kind === 'public') this._h.onStatus?.(ex, 'error');
+                } else if (outcome === 'ok' && !conn.confirmed) {
+                  conn.confirmed = true;
+                  if (conn.kind === 'public') this._h.onStatus?.(ex, 'open');
+                }
+              } catch {}
+            };
+            ws.onerror = () => {
+              if (!conn.manualClose && conn.kind === 'public') this._h.onStatus?.(ex, 'error');
+            };
+            ws.onclose = () => {
+              clearInterval(conn.pingTimer);
+              if (conn.manualClose || this._closed) return;
+              if (conn.kind === 'public') this._h.onStatus?.(ex, 'reconnecting');
+              const backoff = Math.min(15_000, 1200 * Math.pow(1.8, conn.attempt++));
+              conn.retryTimer = setTimeout(start, backoff);
+            };
+          } catch {
+            if (conn.kind === 'public') this._h.onStatus?.(ex, 'error');
+          }
+        };
+
+        if (delayMs > 0) conn.retryTimer = setTimeout(start, delayMs);
+        else start();
+      }
+    }
+
+    _sendSub(ex, kind, ws, spec) {
+      const markSyms = new Set(spec.held || []);
+      if (spec.chart?.symbol) markSyms.add(String(spec.chart.symbol).toUpperCase());
+
+      if (ex === 'hyperliquid') {
+        ws.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'allMids' } }));
+        if (spec.chart) {
+          ws.send(JSON.stringify({
+            method: 'subscribe',
+            subscription: { type: 'candle', coin: spec.chart.symbol, interval: HL_TF[spec.chart.tf] || '1h' },
+          }));
+        }
+        // 为当前主图与所有持仓币种独立订阅 activeAssetCtx，确保每个持仓都有实时 markPx
+        for (const coin of [...markSyms].slice(0, 25)) {
+          ws.send(JSON.stringify({
+            method: 'subscribe',
+            subscription: { type: 'activeAssetCtx', coin },
+          }));
+        }
+      } else if (ex === 'okx') {
+        const args = [];
+        if (kind === 'public') {
+          for (const sym of [...spec.watch].slice(0, 25)) {
+            args.push({ channel: 'tickers', instId: sym });
+          }
+          // 为当前主图与所有持仓品种订阅 mark-price 与 funding-rate
+          for (const sym of [...markSyms].slice(0, 25)) {
+            args.push({ channel: 'mark-price', instId: sym });
+            args.push({ channel: 'funding-rate', instId: sym });
+          }
+        } else if (kind === 'business' && spec.chart) {
+          args.push({ channel: `candle${OKX_TF[spec.chart.tf] || '1H'}`, instId: spec.chart.symbol });
+        }
+        if (args.length) ws.send(JSON.stringify({ op: 'subscribe', args }));
+      }
+    }
+
+    _handleMessage(ex, msg, spec) {
+      const now = Date.now();
+      if (!msg || typeof msg !== 'object') return 'ignore';
+
+      if (ex === 'hyperliquid') {
+        if (msg.channel === 'subscriptionResponse') return 'ok';
+        if (msg.channel === 'error') return 'error';
+        if (msg.channel === 'allMids' && msg.data?.mids) {
+          const mids = msg.data.mids;
+          for (const sym of spec.watch) {
+            const px = Number(mids[sym]);
+            if (px > 0) this._h.onTick?.('hyperliquid', sym, { lastPx: px, ts: now });
+          }
+          return 'ok';
+        }
+        if (msg.channel === 'activeAssetCtx' && msg.data?.ctx) {
+          const sym = String(msg.data.coin || spec.chart?.symbol || '').toUpperCase();
+          const c = msg.data.ctx;
+          const markPx = Number(c.markPx);
+          const midPx = Number(c.midPx) || 0;
+          const prevPx = Number(c.prevDayPx) || markPx;
+          if (markPx > 0) {
+            this._h.onTick?.('hyperliquid', sym, {
+              ...(midPx > 0 ? { lastPx: midPx } : {}),
+              markPx,
+              fundingRate: Number.isFinite(Number(c.funding)) ? Number(c.funding) : undefined,
+              chg24hPct: prevPx > 0 ? +(((markPx - prevPx) / prevPx) * 100).toFixed(2) : undefined,
+              ts: now,
+            });
+            return 'ok';
+          }
+        }
+        if (msg.channel === 'candle' && msg.data) {
+          const d = msg.data;
+          const sym = String(d.s || spec.chart?.symbol || '').toUpperCase();
+          const bar = {
+            time: Math.floor(Number(d.t) / 1000),
+            open: Number(d.o), high: Number(d.h), low: Number(d.l), close: Number(d.c), volume: Number(d.v || 0),
+          };
+          if (bar.close > 0 && spec.chart) this._h.onCandle?.('hyperliquid', sym, spec.chart.tf, bar);
+          return 'ok';
+        }
+        return 'ignore';
+      }
+
+      if (ex === 'okx') {
+        if (msg.event === 'subscribe') return 'ok';
+        if (msg.event === 'error') return 'error';
+        if (msg.arg && Array.isArray(msg.data) && msg.data.length) {
+          const ch = String(msg.arg.channel || '');
+          const sym = String(msg.arg.instId || '').toUpperCase();
+          const d = msg.data[0];
+          if (ch === 'tickers') {
+            const lastPx = Number(d.last), open24 = Number(d.open24h) || lastPx;
+            if (lastPx > 0) {
+              this._h.onTick?.('okx', sym, {
+                lastPx,
+                chg24hPct: open24 > 0 ? +(((lastPx - open24) / open24) * 100).toFixed(2) : undefined,
+                ts: Number(d.ts) || now,
+              });
+              return 'ok';
+            }
+          } else if (ch === 'mark-price') {
+            const markPx = Number(d.markPx);
+            if (markPx > 0) {
+              this._h.onTick?.('okx', sym, { markPx, ts: Number(d.ts) || now });
+              return 'ok';
+            }
+          } else if (ch === 'funding-rate') {
+            const rate = Number(d.fundingRate);
+            if (Number.isFinite(rate)) {
+              this._h.onTick?.('okx', sym, {
+                fundingRate: rate, nextFundingTime: Number(d.fundingTime) || undefined, ts: now,
+              });
+              return 'ok';
+            }
+          } else if (ch.startsWith('candle') && Array.isArray(d) && spec.chart) {
+            const bar = {
+              time: Math.floor(Number(d[0]) / 1000),
+              open: Number(d[1]), high: Number(d[2]), low: Number(d[3]), close: Number(d[4]), volume: Number(d[7] ?? d[5] ?? 0),
+            };
+            if (bar.close > 0) this._h.onCandle?.('okx', sym, spec.chart.tf, bar);
+            return 'ok';
+          }
+        }
+        return 'ignore';
+      }
+
+      if (ex === 'binance' && msg.data) {
+        const d = msg.data;
+        const evType = d.e;
+        const sym = String(d.s || '').toUpperCase();
+        if (evType === '24hrMiniTicker') {
+          const lastPx = Number(d.c), open24 = Number(d.o) || lastPx;
+          if (lastPx > 0) {
+            this._h.onTick?.('binance', sym, {
+              lastPx, chg24hPct: open24 > 0 ? +(((lastPx - open24) / open24) * 100).toFixed(2) : undefined, ts: Number(d.E) || now,
+            });
+            return 'ok';
+          }
+        } else if (evType === 'markPriceUpdate') {
+          const markPx = Number(d.p);
+          if (markPx > 0) {
+            this._h.onTick?.('binance', sym, {
+              markPx,
+              fundingRate: Number.isFinite(Number(d.r)) ? Number(d.r) : undefined,
+              nextFundingTime: Number(d.T) || undefined,
+              ts: Number(d.E) || now,
+            });
+            return 'ok';
+          }
+        } else if (evType === 'kline' && d.k && spec.chart) {
+          const k = d.k;
+          const bar = {
+            time: Math.floor(Number(k.t) / 1000),
+            open: Number(k.o), high: Number(k.h), low: Number(k.l), close: Number(k.c), volume: Number(k.v || 0),
+          };
+          if (bar.close > 0) this._h.onCandle?.('binance', sym, spec.chart.tf, bar);
+          return 'ok';
+        }
+      }
+      return 'ignore';
+    }
+  }
+
+  const api = {
+    TF_LIST,
+    TF_SEC,
+    buildUrl,
+    normalizeHlMarkets,
+    normalizeHlCandles,
+    normalizeHlFunding,
+    normalizeOkxMarkets,
+    normalizeOkxCandles,
+    normalizeOkxFunding,
+    normalizeBinanceMarkets,
+    normalizeBinanceCandles,
+    normalizeBinanceFunding,
+    fetchMarkets,
+    fetchCurrentFunding,
+    fetchCandles,
+    fetchMarkCandles,
+    fetchReconcileBars,
+    fetchFundingHistory,
+    LiveFeedClient,
+  };
+
+  root.ExchangeHub = api;
+  if (typeof module !== 'undefined') module.exports = api;
+})(typeof window !== 'undefined' ? window : globalThis);
