@@ -505,6 +505,51 @@ button:active:not(:disabled) {
   to { transform: rotate(360deg); }
 }
 
+.cat-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.cat-filter-row::-webkit-scrollbar { display: none; }
+
+.cat-chip {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-spring);
+}
+.cat-chip.active {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.cat-chip:active { transform: scale(0.95); }
+
+.cat-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.cat-tag.cat-stock {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.cat-tag.cat-cmd {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
 .market-cols-head {
   display: grid;
   grid-template-columns: 1.28fr 1fr 0.82fr;

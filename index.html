@@ -66,13 +66,19 @@
           </div>
           <div class="search-row">
             <div class="search-wrap">
-              <input type="search" id="marketSearch" class="field-input" placeholder="搜索合约，如 BTC / SOL / HYPE / PEPE" autocomplete="off" />
+              <input type="search" id="marketSearch" class="field-input" placeholder="搜索合约，如 BTC / NVDA / TSLA / XAU / SOL" autocomplete="off" />
               <button type="button" class="input-clear hidden" id="btnClearSearch" aria-label="清空搜索">✕</button>
             </div>
             <button type="button" class="chip-btn" id="btnFilterFav" aria-pressed="false">★ 自选</button>
             <button type="button" class="chip-btn icon-chip" id="btnRefreshMarkets" aria-label="刷新行情" title="刷新行情">
               <svg class="ui-ico refresh-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v2.8h-2.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
+          </div>
+          <div class="cat-filter-row" id="marketCatChips" role="tablist" aria-label="合约分类筛选">
+            <button type="button" class="cat-chip active" data-cat="all" role="tab" aria-selected="true">全部</button>
+            <button type="button" class="cat-chip" data-cat="crypto" role="tab" aria-selected="false">加密</button>
+            <button type="button" class="cat-chip" data-cat="stock" role="tab" aria-selected="false">美股</button>
+            <button type="button" class="cat-chip" data-cat="commodity" role="tab" aria-selected="false">大宗</button>
           </div>
           <div id="marketAlert" class="inline-alert hidden"></div>
         </div>

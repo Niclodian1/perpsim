@@ -66,6 +66,7 @@
 
   let reviewSubtab = 'stats';
   let marketExchangeTab = 'hyperliquid';
+  let marketCategory = 'all'; // 'all' | 'crypto' | 'stock' | 'commodity'
   let marketFavOnly = false;
   let activeSheet = null;
   let sheetPosId = null;
@@ -251,21 +252,62 @@
     el.dataset.expanded = expanded ? 'true' : 'false';
   }
 
+  // 常用中文搜索别名（方便在手机端直接搜「英伟达」「特斯拉」「黄金」「纳指」等）
+  const SEARCH_ALIASES = {
+    '英伟达': ['NVDA'],
+    '特斯拉': ['TSLA'],
+    '苹果': ['AAPL'],
+    '微软': ['MSFT'],
+    '亚马逊': ['AMZN'],
+    '谷歌': ['GOOGL', 'GOOG'],
+    '脸书': ['META'],
+    '奈飞': ['NFLX'],
+    '超微': ['AMD'],
+    '英特尔': ['INTC'],
+    '博通': ['AVGO'],
+    '台积电': ['TSM'],
+    '阿斯麦': ['ASML'],
+    '美光': ['MU'],
+    '微策略': ['MSTR'],
+    '阿里': ['BABA'],
+    '百度': ['BIDU'],
+    '纳指': ['QQQ', 'XYZ100', 'NDX'],
+    '标普': ['SPY', 'SP500', 'SPX'],
+    '半导体': ['SOXL', 'NVDA', 'AMD', 'TSM', 'AVGO'],
+    '黄金': ['XAU', 'GOLD', 'PAXG'],
+    '白银': ['XAG', 'SILVER'],
+    '原油': ['CL', 'BRENTOIL', 'BZ', 'WTI'],
+    '铜': ['COPPER', 'XCU'],
+    '天然气': ['NG', 'NATGAS'],
+    '比特币': ['BTC'],
+    '以太坊': ['ETH'],
+  };
+
+  function getMarketMaxLev(exchange, symbol) {
+    const sym = C.normalizeSymbol(exchange, symbol);
+    const exCap = C.EXCHANGES[exchange]?.maxLevCap || 50;
+    const hit = (marketCatalog[exchange] || []).find(m => m.symbol === sym);
+    if (hit && Number(hit.maxLeverage) > 0) return Math.min(exCap, Math.round(Number(hit.maxLeverage)));
+    return exCap;
+  }
+
   // ---- 报价与 K 线归属校验 ----
   function getQuote(exchange, symbol) {
-    const k = C.marketKey(exchange, symbol);
+    const sym = C.normalizeSymbol(exchange, symbol);
+    const k = C.marketKey(exchange, sym);
     const q = priceMap[k];
     if (q && q.lastPx > 0) return q;
     const list = marketCatalog[exchange] || [];
-    const hit = list.find(m => m.symbol === String(symbol).toUpperCase());
+    const hit = list.find(m => m.symbol === sym);
     if (hit && hit.lastPx > 0) return hit;
     return q || null;
   }
 
   function activeCandlesMatch(exchange, symbol, tf = null) {
+    const sym = C.normalizeSymbol(exchange, symbol);
     return activeCandlesMeta.loaded
       && activeCandlesMeta.exchange === exchange
-      && activeCandlesMeta.symbol === String(symbol || '').toUpperCase()
+      && activeCandlesMeta.symbol === sym
       && (tf == null || activeCandlesMeta.tf === tf)
       && activeCandles.length > 0;
   }
@@ -280,9 +322,10 @@
   }
 
   function getCurrentPrice(exchange, symbol) {
-    const px = getTradablePrice(exchange, symbol);
+    const sym = C.normalizeSymbol(exchange, symbol);
+    const px = getTradablePrice(exchange, sym);
     if (px > 0) return px;
-    const pos = state.positions.find(p => p.exchange === exchange && p.symbol === symbol);
+    const pos = state.positions.find(p => p.exchange === exchange && p.symbol === sym);
     return pos?.lastPrice || 0;
   }
 
@@ -297,21 +340,23 @@
   }
 
   function mapCoinToExchangeSymbol(coin, targetEx) {
-    const clean = String(coin || 'BTC').replace(/-USDT-SWAP$/i, '').replace(/USDT$/i, '').toUpperCase() || 'BTC';
-    if (targetEx === 'okx') return `${clean}-USDT-SWAP`;
-    if (targetEx === 'binance') return `${clean}USDT`;
-    return clean;
+    const raw = String(coin || 'BTC').replace(/^[a-z0-9]+:/i, '').replace(/-USDT-SWAP$/i, '').replace(/USDT$/i, '').toUpperCase() || 'BTC';
+    const hit = (marketCatalog[targetEx] || []).find(m => m.coin === raw);
+    if (hit) return hit.symbol;
+    if (targetEx === 'okx') return `${raw}-USDT-SWAP`;
+    if (targetEx === 'binance') return `${raw}USDT`;
+    return raw;
   }
 
   function isWatched(exchange, symbol) {
-    const sym = String(symbol).toUpperCase();
-    return (state.watchlist || []).some(w => w.exchange === exchange && w.symbol === sym);
+    const sym = C.normalizeSymbol(exchange, symbol);
+    return (state.watchlist || []).some(w => w.exchange === exchange && C.normalizeSymbol(w.exchange, w.symbol) === sym);
   }
 
   function toggleWatch(exchange, symbol, starEl = null) {
-    const sym = String(symbol).toUpperCase();
+    const sym = C.normalizeSymbol(exchange, symbol);
     const list = Array.isArray(state.watchlist) ? [...state.watchlist] : [];
-    const idx = list.findIndex(w => w.exchange === exchange && w.symbol === sym);
+    const idx = list.findIndex(w => w.exchange === exchange && C.normalizeSymbol(w.exchange, w.symbol) === sym);
     const wasWatched = idx >= 0;
     if (wasWatched) list.splice(idx, 1);
     else list.unshift({ exchange, symbol: sym });
@@ -606,30 +651,58 @@
     const errCode = marketErrCodes[marketExchangeTab];
     if (err) {
       alertEl.className = 'inline-alert warn-box';
-      if (errCode === 'GEO_BLOCKED_451' || marketExchangeTab === 'binance') {
-        alertEl.innerHTML = `
-          <span>${escHtml(err)}</span>
-          <div class="alert-cta-row">
-            <button type="button" class="alert-btn" data-switch-ex="hyperliquid">切到 Hyperliquid</button>
-            <button type="button" class="link-btn" data-jump-proxy="1">配置代理 →</button>
-          </div>
-        `;
-      } else {
-        alertEl.innerHTML = `<span>${escHtml(err)}</span>`;
-      }
+      const showHlBtn = marketExchangeTab !== 'hyperliquid';
+      alertEl.innerHTML = `
+        <span>${escHtml(err)}</span>
+        <div class="alert-cta-row">
+          <button type="button" class="alert-btn" data-retry-markets="1">重新加载</button>
+          ${showHlBtn ? '<button type="button" class="alert-btn" data-switch-ex="hyperliquid">切到 Hyperliquid</button>' : ''}
+          <button type="button" class="link-btn" data-jump-proxy="1">配置代理 →</button>
+        </div>
+      `;
     } else {
       alertEl.className = 'inline-alert hidden';
       alertEl.textContent = '';
     }
 
-    const q = qRaw.trim().toUpperCase();
     const raw = marketCatalog[marketExchangeTab] || [];
+    const catCounts = { all: raw.length, crypto: 0, stock: 0, commodity: 0 };
+    for (const m of raw) {
+      const cat = m.category || 'crypto';
+      if (cat === 'stock') catCounts.stock++;
+      else if (cat === 'commodity') catCounts.commodity++;
+      else catCounts.crypto++;
+    }
+    const catLabels = { all: '全部', crypto: '加密', stock: '美股', commodity: '大宗' };
+    document.querySelectorAll('#marketCatChips .cat-chip').forEach(btn => {
+      const c = btn.dataset.cat || 'all';
+      const act = c === marketCategory;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-selected', String(act));
+      const cnt = catCounts[c] || 0;
+      btn.textContent = raw.length > 0 && c !== 'all' ? `${catLabels[c]} ${cnt}` : catLabels[c];
+    });
+
+    const qTrim = qRaw.trim();
+    const q = qTrim.toUpperCase();
+    const aliasHits = [];
+    if (qTrim) {
+      for (const [zh, syms] of Object.entries(SEARCH_ALIASES)) {
+        if (zh.includes(qTrim) || qTrim.includes(zh)) aliasHits.push(...syms);
+      }
+    }
     const exInfo = C.EXCHANGES[marketExchangeTab];
     const heldSet = new Set(state.positions.filter(p => p.exchange === marketExchangeTab).map(p => p.symbol));
     const items = raw.filter(m => {
+      const cat = m.category || 'crypto';
+      if (marketCategory !== 'all' && cat !== marketCategory) return false;
       if (marketFavOnly && !isWatched(marketExchangeTab, m.symbol)) return false;
       if (!q) return true;
-      return m.coin.toUpperCase().includes(q) || m.symbol.toUpperCase().includes(q);
+      const coinUp = m.coin.toUpperCase();
+      const symUp = m.symbol.toUpperCase();
+      if (coinUp.includes(q) || symUp.includes(q)) return true;
+      if (aliasHits.length && aliasHits.some(a => coinUp === a || coinUp.includes(a))) return true;
+      return false;
     });
 
     const container = $('marketList');
@@ -637,7 +710,7 @@
       if (marketFavOnly) {
         const otherFavEx = C.EXCHANGE_IDS.find(ex => ex !== marketExchangeTab && (state.watchlist || []).some(w => w.exchange === ex));
         container.innerHTML = `<div class="empty-state">
-          <span>${escHtml(exInfo.name)} 还没有自选合约</span>
+          <span>${escHtml(exInfo.name)} 当前筛选下暂无自选合约</span>
           ${otherFavEx ? `<button type="button" class="action-btn primary" data-switch-ex="${escHtml(otherFavEx)}" style="flex:0;min-width:160px">查看 ${escHtml(C.EXCHANGES[otherFavEx].name)} 自选</button>` : ''}
         </div>`;
       } else {
@@ -646,7 +719,7 @@
       return;
     }
 
-    container.innerHTML = items.slice(0, 120).map(m => {
+    container.innerHTML = items.slice(0, 260).map(m => {
       const k = C.marketKey(marketExchangeTab, m.symbol);
       const live = priceMap[k] || m;
       const px = live.lastPx || m.lastPx;
@@ -655,6 +728,9 @@
       const watched = isWatched(marketExchangeTab, m.symbol);
       const selected = ui.exchange === marketExchangeTab && ui.symbol === m.symbol;
       const isHeld = heldSet.has(m.symbol);
+      const catTagHtml = m.category === 'stock'
+        ? '<span class="cat-tag cat-stock">美股</span>'
+        : (m.category === 'commodity' ? '<span class="cat-tag cat-cmd">大宗</span>' : '');
       return `
         <div class="market-row ${selected ? 'selected' : ''}" data-mkt-key="${escHtml(k)}" data-pick-ex="${escHtml(marketExchangeTab)}" data-pick-sym="${escHtml(m.symbol)}">
           <div class="mkt-left">
@@ -662,9 +738,10 @@
             <div class="mkt-name-col">
               <div class="mkt-coin-line">
                 <span class="mkt-coin">${escHtml(m.coin)}</span>
+                ${catTagHtml}
                 ${isHeld ? '<span class="held-tag">持仓中</span>' : ''}
               </div>
-              <span class="mkt-sub num">${escHtml(m.symbol)} · ${fmtVolUsd(m.vol24hUsd)}</span>
+              <span class="mkt-sub num">${fmtVolUsd(m.vol24hUsd)} · ${escHtml(m.symbol)}</span>
             </div>
           </div>
           <div class="mkt-px-col num">
@@ -745,7 +822,7 @@
   // ---- Tab 2: 交易与图表 ----
   async function selectMarket(exchange, symbol, switchToTrade = true) {
     const nextEx = C.EXCHANGE_IDS.includes(exchange) ? exchange : 'hyperliquid';
-    const nextSym = String(symbol || 'BTC').trim().toUpperCase();
+    const nextSym = C.normalizeSymbol(nextEx, symbol || 'BTC');
     const changed = nextEx !== ui.exchange || nextSym !== ui.symbol;
     ui.exchange = nextEx;
     ui.symbol = nextSym;
@@ -1611,9 +1688,9 @@
               </div>
 
               <div class="form-block">
-                <label class="form-label" for="setProxyUrl">Binance 行情代理地址（选填）</label>
+                <label class="form-label" for="setProxyUrl">行情加速代理地址（选填）</label>
                 <input type="url" id="setProxyUrl" class="field-input" value="${escHtml(cfg.proxyBaseUrl)}" placeholder="https://your-worker.workers.dev" />
-                <span class="form-hint">仅在当前网络无法直连 Binance 时需要，留空默认直连</span>
+                <span class="form-hint">支持同时加速 OKX / Binance / HL，仅在直连受限时需要，留空默认直连</span>
               </div>
             </div>
           </div>
@@ -1891,8 +1968,9 @@
       orderDraft.tpMode = 'none';
       orderDraft.tagsOpen = false;
 
-      const maxLev = C.EXCHANGES[ui.exchange].maxLevCap;
+      const maxLev = getMarketMaxLev(ui.exchange, ui.symbol);
       const defLev = Math.min(maxLev, state.cfg.defaultLeverage || 5);
+      $('ordLevInput').max = String(maxLev);
       $('ordLevInput').value = String(defLev);
       $('ordRiskInput').value = String(orderDraft.riskUnit === 'usd' ? state.cfg.defaultRiskUsd : state.cfg.defaultRiskPct);
 
@@ -2040,11 +2118,14 @@
     const acct = C.accountSummary(state, priceMap);
     $('ordAvailCashHint').textContent = `可用余额 ${fmtU(acct.cashBalance)}`;
 
+    const maxLev = getMarketMaxLev(ui.exchange, ui.symbol);
     const lev = Number($('ordLevInput').value) || state.cfg.defaultLeverage;
     const feePctStr = fmtFeePct(C.effectiveFeeSlipBps(state.cfg, ui.exchange));
-    $('ordLevHint').textContent = `最高 ${exInfo.maxLevCap}x · 单边费率 ${feePctStr}`;
+    $('ordLevHint').textContent = `最高 ${maxLev}x · 单边费率 ${feePctStr}`;
     document.querySelectorAll('#ordLevChips .mini-chip').forEach(btn => {
-      btn.classList.toggle('active', Number(btn.dataset.lev) === lev);
+      const chipLev = Number(btn.dataset.lev);
+      btn.disabled = chipLev > maxLev;
+      btn.classList.toggle('active', chipLev === lev);
     });
 
     // 风险快捷芯片
@@ -2081,7 +2162,8 @@
     const acct = C.accountSummary(state, priceMap);
     const levRead = readNumericField($('ordLevInput'), '杠杆倍数', { required: true, round: false });
     if (!levRead.ok) return { ok: false, error: levRead.error };
-    const lev = Math.max(1, Math.min(C.EXCHANGES[ui.exchange].maxLevCap, Math.round(levRead.value)));
+    const maxLev = getMarketMaxLev(ui.exchange, ui.symbol);
+    const lev = Math.max(1, Math.min(maxLev, Math.round(levRead.value)));
     const feeRate = C.effectiveFeeRate(state.cfg, ui.exchange);
 
     let plan;
@@ -2147,7 +2229,7 @@
     let safeStopPrice = null;
     if (plan.liqBeforeStop && plan.stopPrice != null) {
       const estLev = plan.stopDistPct > 0
-        ? Math.min(C.EXCHANGES[ui.exchange].maxLevCap, Math.max(1, Math.floor(0.90 / (plan.stopDistPct / 100 + state.cfg.mmr + feeRate))))
+        ? Math.min(maxLev, Math.max(1, Math.floor(0.90 / (plan.stopDistPct / 100 + state.cfg.mmr + feeRate))))
         : 1;
       const tryLevs = [...new Set([estLev, Math.max(1, estLev - 1), 1])].filter(x => x >= 1 && x < lev);
       for (const tl of tryLevs) {
@@ -3040,7 +3122,8 @@
     liveFeed.setSubscriptions(serialized);
   }
 
-  function handleLiveTick(exchange, symbol, tick) {
+  function handleLiveTick(exchange, rawSymbol, tick) {
+    const symbol = C.normalizeSymbol(exchange, rawSymbol);
     const k = C.marketKey(exchange, symbol);
     const prev = priceMap[k] || {};
     const now = tick.ts || Date.now();
@@ -3114,7 +3197,8 @@
     });
   }
 
-  function handleLiveCandle(exchange, symbol, tf, bar) {
+  function handleLiveCandle(exchange, rawSymbol, tf, bar) {
+    const symbol = C.normalizeSymbol(exchange, rawSymbol);
     if (!activeCandlesMatch(exchange, symbol, tf)) {
       if (exchange !== ui.exchange || symbol !== ui.symbol || tf !== ui.tf) return;
     }
@@ -3327,8 +3411,18 @@
       marketFavOnly = !marketFavOnly;
       renderMarketList();
     });
+    $('marketCatChips')?.addEventListener('click', e => {
+      const btn = e.target.closest('[data-cat]');
+      if (!btn) return;
+      marketCategory = btn.dataset.cat || 'all';
+      renderMarketList();
+    });
     $('btnRefreshMarkets').addEventListener('click', () => ensureMarketsLoaded(marketExchangeTab, { force: true, silent: false }));
     $('marketAlert').addEventListener('click', e => {
+      if (e.target.closest('[data-retry-markets]')) {
+        ensureMarketsLoaded(marketExchangeTab, { force: true, silent: false });
+        return;
+      }
       const sw = e.target.closest('[data-switch-ex]');
       if (sw) {
         marketExchangeTab = sw.dataset.switchEx;
@@ -3761,6 +3855,7 @@
     ]);
     state = loadedState || C.createInitialState();
     ui = loadedUi || { ...Persist.DEFAULT_UI_PREFS };
+    ui.symbol = C.normalizeSymbol(ui.exchange, ui.symbol || 'BTC');
     marketExchangeTab = ui.exchange;
 
     applyTheme(ui.theme, false);
@@ -3807,15 +3902,22 @@
       reconcileAllPositions(false);
     }
 
-    // 定期保底静默 REST 刷新（绝不清屏或重置滚动条）
+    // 定期保底静默 REST 刷新（WS 断开时当前交易所按 10s 加速兜底，绝不清屏或重置滚动条）
+    let pollTick = 0;
     pollTimer = setInterval(() => {
       if (document.visibilityState !== 'visible') return;
-      const exList = [...new Set([ui.exchange, ...state.positions.map(p => p.exchange)])];
-      for (const ex of exList) ensureMarketsLoaded(ex, { force: true, silent: true });
-      if (state.positions.length || (state.pendingFunding?.length || 0) > 0) {
-        reconcileAllPositions(false);
+      pollTick++;
+      const wsAlive = wsStatus[ui.exchange] === 'open';
+      if (pollTick % 3 === 0) {
+        const exList = [...new Set([ui.exchange, ...state.positions.map(p => p.exchange)])];
+        for (const ex of exList) ensureMarketsLoaded(ex, { force: true, silent: true });
+        if (state.positions.length || (state.pendingFunding?.length || 0) > 0) {
+          reconcileAllPositions(false);
+        }
+      } else if (!wsAlive) {
+        ensureMarketsLoaded(ui.exchange, { force: true, silent: true });
       }
-    }, 30_000);
+    }, 10_000);
 
     if ('serviceWorker' in navigator && !location.protocol.startsWith('file')) {
       navigator.serviceWorker.register('./sw.js').catch(() => {});

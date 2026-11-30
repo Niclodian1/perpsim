@@ -25,11 +25,17 @@
     { exchange: 'hyperliquid', symbol: 'ETH' },
     { exchange: 'hyperliquid', symbol: 'SOL' },
     { exchange: 'hyperliquid', symbol: 'HYPE' },
+    { exchange: 'hyperliquid', symbol: 'xyz:NVDA' },
+    { exchange: 'hyperliquid', symbol: 'xyz:TSLA' },
+    { exchange: 'hyperliquid', symbol: 'xyz:SP500' },
     { exchange: 'okx', symbol: 'BTC-USDT-SWAP' },
     { exchange: 'okx', symbol: 'ETH-USDT-SWAP' },
-    { exchange: 'okx', symbol: 'SOL-USDT-SWAP' },
+    { exchange: 'okx', symbol: 'NVDA-USDT-SWAP' },
+    { exchange: 'okx', symbol: 'TSLA-USDT-SWAP' },
     { exchange: 'binance', symbol: 'BTCUSDT' },
     { exchange: 'binance', symbol: 'ETHUSDT' },
+    { exchange: 'binance', symbol: 'NVDAUSDT' },
+    { exchange: 'binance', symbol: 'TSLAUSDT' },
   ];
 
   const DEFAULT_CFG = {
@@ -161,14 +167,28 @@
     return effectiveFeeSlipBps(cfg, exchange) / 10000;
   }
 
+  function normalizeSymbol(exchange, symbol) {
+    const raw = String(symbol || '').trim();
+    if (!raw) return '';
+    if (String(exchange || '').toLowerCase() === 'hyperliquid' && raw.includes(':')) {
+      const idx = raw.indexOf(':');
+      const dex = raw.slice(0, idx).toLowerCase();
+      const coin = raw.slice(idx + 1).toUpperCase();
+      return `${dex}:${coin}`;
+    }
+    return raw.toUpperCase();
+  }
+
   function marketKey(exchange, symbol) {
-    return `${String(exchange || '').toLowerCase()}:${String(symbol || '').toUpperCase()}`;
+    const ex = String(exchange || '').toLowerCase();
+    return `${ex}:${normalizeSymbol(ex, symbol)}`;
   }
 
   function displayCoin(exchange, symbol) {
-    const s = String(symbol || '').toUpperCase();
+    const s = normalizeSymbol(exchange, symbol);
     if (exchange === 'okx') return s.replace(/-USDT-SWAP$/i, '').replace(/-USD-SWAP$/i, '');
     if (exchange === 'binance') return s.replace(/USDT$/i, '');
+    if (exchange === 'hyperliquid' && s.includes(':')) return s.slice(s.indexOf(':') + 1);
     return s;
   }
 
@@ -516,7 +536,7 @@
     const cfg = normalizeCfg(cfgOverride || state.cfg);
     state.cfg = cfg;
     const exchange = EXCHANGE_IDS.includes(order?.exchange) ? order.exchange : 'hyperliquid';
-    const symbol = String(order?.symbol || '').trim().toUpperCase();
+    const symbol = normalizeSymbol(exchange, order?.symbol);
     const side = order?.side === '空' ? '空' : '多';
     const price = Number(order?.fillPrice);
     const qty = Number(order?.qty);
@@ -1480,7 +1500,7 @@
       for (const p of src.positions.slice(0, 100)) {
         if (!p || typeof p !== 'object') continue;
         if (!EXCHANGE_IDS.includes(p.exchange)) continue;
-        const sym = String(p.symbol || '').trim().toUpperCase().slice(0, 32);
+        const sym = normalizeSymbol(p.exchange, p.symbol).slice(0, 32);
         const qty = Number(p.qty), avg = Number(p.avgEntry), cm = Number(p.cashMargin);
         if (!sym || !(qty > 0) || !(avg > 0) || !(cm >= 0)) continue;
         const side = p.side === '空' ? '空' : '多';
@@ -1542,7 +1562,7 @@
       for (const tr of src.trades.slice(0, 2000)) {
         if (!tr || typeof tr !== 'object') continue;
         if (!EXCHANGE_IDS.includes(tr.exchange)) continue;
-        const sym = String(tr.symbol || '').trim().toUpperCase().slice(0, 32);
+        const sym = normalizeSymbol(tr.exchange, tr.symbol).slice(0, 32);
         const net = Number(tr.netPnl);
         if (!sym || !Number.isFinite(net)) continue;
         cleanTrades.push({
@@ -1599,8 +1619,8 @@
           id: String(f.id || makeId('fnd')).slice(0, 48),
           pid: Math.round(Number(f.pid) || 0),
           exchange: f.exchange,
-          symbol: String(f.symbol || '').toUpperCase().slice(0, 32),
-          coin: String(f.coin || '').toUpperCase().slice(0, 20),
+          symbol: normalizeSymbol(f.exchange, f.symbol).slice(0, 32),
+          coin: String(f.coin || displayCoin(f.exchange, f.symbol)).toUpperCase().slice(0, 20),
           side: f.side === '空' ? '空' : '多',
           ts, rate,
           markPx: Number.isFinite(Number(f.markPx)) ? Number(f.markPx) : 0,
@@ -1618,7 +1638,7 @@
     const cleanWatch = Array.isArray(src.watchlist)
       ? src.watchlist.slice(0, 60)
           .filter(w => w && EXCHANGE_IDS.includes(w.exchange) && String(w.symbol || '').trim())
-          .map(w => ({ exchange: w.exchange, symbol: String(w.symbol).trim().toUpperCase().slice(0, 32) }))
+          .map(w => ({ exchange: w.exchange, symbol: normalizeSymbol(w.exchange, w.symbol).slice(0, 32) }))
       : DEFAULT_WATCHLIST.map(x => ({ ...x }));
 
     const maxPid = Math.max(
@@ -1635,8 +1655,8 @@
             tradeId: String(x.tradeId || '').slice(0, 48),
             pid: Math.round(Number(x.pid) || 0),
             exchange: x.exchange,
-            symbol: String(x.symbol || '').toUpperCase().slice(0, 32),
-            coin: String(x.coin || '').toUpperCase().slice(0, 20),
+            symbol: normalizeSymbol(x.exchange, x.symbol).slice(0, 32),
+            coin: String(x.coin || displayCoin(x.exchange, x.symbol)).toUpperCase().slice(0, 20),
             side: x.side === '空' ? '空' : '多',
             qty: r8(Number(x.qty)),
             fromMs: Number(x.fromMs) || 0,
@@ -1674,6 +1694,7 @@
     normalizeCfg,
     effectiveFeeSlipBps,
     effectiveFeeRate,
+    normalizeSymbol,
     marketKey,
     displayCoin,
     roundSig,
