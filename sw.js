@@ -1,6 +1,6 @@
 // apps/perpsim-mobile/sw.js
 // 永续模拟 PWA Service Worker：按注册 scope 隔离缓存、原子版本壳升级、绝对放行所有交易所与代理请求
-const BUILD_REV = '20261130-2';
+const BUILD_REV = '20261130-4';
 const CACHE_PREFIX = 'perpsim-shell:';
 const SHELL_ASSETS = [
   './',
@@ -9,6 +9,7 @@ const SHELL_ASSETS = [
   './js/sim-core.js',
   './js/exchanges.js',
   './js/persist.js',
+  './js/motion.js',
   './js/chart.js',
   './js/app.js',
   './vendor/lightweight-charts.standalone.production.js',

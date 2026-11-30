@@ -521,13 +521,18 @@
     const price = Number(order?.fillPrice);
     const qty = Number(order?.qty);
     const lev = clamp(Number(order?.leverage) || cfg.defaultLeverage, 1, EXCHANGES[exchange].maxLevCap);
-    const stop = order?.stop != null && order.stop !== '' ? Number(order.stop) : null;
-    const tp = order?.tp != null && order.tp !== '' ? Number(order.tp) : null;
+    const rawStop = order?.stop != null && order.stop !== '' ? Number(order.stop) : null;
+    const rawTp = order?.tp != null && order.tp !== '' ? Number(order.tp) : null;
+    const stop = rawStop != null && Number.isFinite(rawStop) ? roundSig(rawStop, 7) : rawStop;
+    const tp = rawTp != null && Number.isFinite(rawTp) ? roundSig(rawTp, 7) : rawTp;
+    const entryRounded = Number.isFinite(price) && price > 0 ? roundSig(price, 7) : price;
     const ts = Number.isFinite(Number(order?.ts)) ? Number(order.ts) : Date.now();
 
     if (!symbol) return { ok: false, error: '未选择交易对', state: prevState };
     if (!(price > 0) || !(qty > 0)) return { ok: false, error: '开仓价格或数量无效', state: prevState };
-    const lvlErr = validateStopTp(side, price, stop, tp);
+    if (stop != null && !(stop > 0)) return { ok: false, error: '止损价无效', state: prevState };
+    if (tp != null && !(tp > 0)) return { ok: false, error: '止盈价无效', state: prevState };
+    const lvlErr = validateStopTp(side, entryRounded, stop, tp);
     if (lvlErr) return { ok: false, error: lvlErr, state: prevState };
 
     const feeRate = effectiveFeeRate(cfg, exchange);
@@ -653,15 +658,15 @@
     const state = cloneState(prevState);
     const pos = state.positions.find(p => p.id === posId);
     if (!pos) return { ok: false, error: '未找到持仓', state: prevState };
-    const nextStop = stop === '' || stop === null || stop === undefined ? null : Number(stop);
-    const nextTp = tp === '' || tp === null || tp === undefined ? null : Number(tp);
+    const nextStop = stop === '' || stop === null || stop === undefined ? null : roundSig(Number(stop), 7);
+    const nextTp = tp === '' || tp === null || tp === undefined ? null : roundSig(Number(tp), 7);
     if (nextStop !== null && !(nextStop > 0)) return { ok: false, error: '止损价须大于 0', state: prevState };
     if (nextTp !== null && !(nextTp > 0)) return { ok: false, error: '止盈价须大于 0', state: prevState };
     const err = validateStopTp(pos.side, posAvgEntry(pos), nextStop, nextTp, curPrice ?? pos.lastPrice);
     if (err) return { ok: false, error: err, state: prevState };
 
-    pos.stop = nextStop != null ? roundSig(nextStop, 7) : null;
-    pos.tp = nextTp != null ? roundSig(nextTp, 7) : null;
+    pos.stop = nextStop != null ? nextStop : null;
+    pos.tp = nextTp != null ? nextTp : null;
     ensureRBasis(pos);
     if (curPrice != null) touchPosR(pos, curPrice);
     state.updatedAt = Date.now();

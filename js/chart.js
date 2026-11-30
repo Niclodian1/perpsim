@@ -3,7 +3,7 @@
 (function (root) {
   'use strict';
 
-  const MA_COLORS = ['#f5a623', '#4ea1ff', '#b975f7', '#26c485', '#f2647d', '#8c97a8'];
+  const MA_COLORS = ['#f5a623', '#60a5fa', '#a78bfa', '#26c485', '#f2647d', '#8c97a8'];
   const FONT = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif';
 
   const THEMES = {
@@ -17,8 +17,8 @@
       down: '#f43f5e',
       upVol: 'rgba(16, 185, 129, 0.42)',
       downVol: 'rgba(244, 63, 94, 0.42)',
-      entryLong: '#3b82f6',
-      entryShort: '#f59e0b',
+      entryLong: '#38bdf8',
+      entryShort: '#e879f9',
       stop: '#f43f5e',
       be: '#10b981',
       tp: '#22c55e',
@@ -35,8 +35,8 @@
       down: '#e11d48',
       upVol: 'rgba(5, 150, 105, 0.36)',
       downVol: 'rgba(225, 29, 72, 0.36)',
-      entryLong: '#2563eb',
-      entryShort: '#d97706',
+      entryLong: '#0284c7',
+      entryShort: '#c026d3',
       stop: '#e11d48',
       be: '#059669',
       tp: '#16a34a',
@@ -252,6 +252,17 @@
 
       this._resizeHandler = () => requestAnimationFrame(() => this.alignPanes());
       root.addEventListener('resize', this._resizeHandler);
+      if (typeof root.ResizeObserver === 'function' && this.mainEl?.parentElement) {
+        let roRaf = 0;
+        this._ro = new root.ResizeObserver(() => {
+          if (roRaf) return;
+          roRaf = requestAnimationFrame(() => {
+            roRaf = 0;
+            this.alignPanes();
+          });
+        });
+        this._ro.observe(this.mainEl.parentElement);
+      }
       this.setOverlays(this.overlays);
     }
 
@@ -493,7 +504,7 @@
             lineWidth: 1,
             lineStyle: LC.LineStyle.Solid,
             axisLabelVisible: true,
-            title: `${pos.side} ${pos.leverage}x`,
+            title: `${pos.side}均价 ${pos.leverage}x`,
           }));
         }
         if (pos.stop > 0) {
@@ -501,7 +512,7 @@
           const isProt = !!st?.protected;
           const eps = core ? core.calcPriceEps(st?.bePrice || pos.stop) : 1e-6;
           const isLocked = isProt && st && (pos.side === '空' ? pos.stop < st.bePrice - eps : pos.stop > st.bePrice + eps);
-          const label = isLocked ? '锁利' : (isProt ? '保本' : '止损');
+          const label = isLocked ? '锁利止损' : (isProt ? '保本止损' : '止损');
           this.priceLines.push(this.candleSeries.createPriceLine({
             price: pos.stop,
             color: isProt ? T.be : T.stop,
@@ -581,6 +592,7 @@
 
     destroy() {
       if (this._resizeHandler) root.removeEventListener('resize', this._resizeHandler);
+      try { this._ro?.disconnect(); } catch {}
       try { this.chart?.remove(); } catch {}
       try { this.volChart?.remove(); } catch {}
       try { this.macdChart?.remove(); } catch {}
