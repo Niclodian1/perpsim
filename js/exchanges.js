@@ -90,12 +90,12 @@
     }
     const timer = ctrl ? setTimeout(() => ctrl.abort(), opts.timeoutMs || 15000) : null;
     try {
-      const res = await fetchFn(url, {
-        method: opts.method || 'GET',
-        headers: opts.headers || (opts.body ? { 'Content-Type': 'application/json' } : undefined),
-        body: opts.body ? JSON.stringify(opts.body) : undefined,
-        signal: ctrl?.signal,
-      });
+      const fetchInit = { method: opts.method || 'GET' };
+      const hdrs = opts.headers || (opts.body ? { 'Content-Type': 'application/json' } : null);
+      if (hdrs) fetchInit.headers = hdrs;
+      if (opts.body) fetchInit.body = JSON.stringify(opts.body);
+      if (ctrl?.signal) fetchInit.signal = ctrl.signal;
+      const res = await fetchFn(url, fetchInit);
       if (res.status === 451) {
         throw makeExchangeError(
           'GEO_BLOCKED_451',
@@ -110,7 +110,21 @@
       if (!res.ok) {
         throw makeExchangeError('HTTP_ERROR', opts.exchange || '', `行情接口返回 HTTP ${res.status}`, res.status);
       }
-      return await res.json();
+      let data;
+      try {
+        data = await res.json();
+      } catch {
+        throw makeExchangeError('INVALID_JSON', opts.exchange || '', `接口返回非 JSON 内容（可能被网络劫持或风控拦截）`, res.status);
+      }
+      // OKX 业务报错有时返回 HTTP 200 + { code: '5xxxx', msg, data: [] }
+      if (opts.exchange === 'okx' && data && typeof data === 'object' && !Array.isArray(data) && data.code && String(data.code) !== '0') {
+        throw makeExchangeError('API_ERROR', 'okx', `OKX 接口返回错误 (${data.code}): ${data.msg || '请稍后重试'}`, res.status);
+      }
+      // Binance 业务报错偶发返回 HTTP 200 + { code: -1xxx, msg }
+      if (opts.exchange === 'binance' && data && typeof data === 'object' && !Array.isArray(data) && Number(data.code) < 0) {
+        throw makeExchangeError('API_ERROR', 'binance', `Binance 接口返回错误 (${data.code}): ${data.msg || '请稍后重试'}`, res.status);
+      }
+      return data;
     } catch (e) {
       if (e && e.code) throw e;
       if (e && e.name === 'AbortError') {
@@ -140,7 +154,7 @@
       return data;
     }
 
-    const hedgeDelayMs = Number.isFinite(Number(opts.hedgeDelayMs)) ? Math.max(200, Number(opts.hedgeDelayMs)) : 3000;
+    const hedgeDelayMs = Number.isFinite(Number(opts.hedgeDelayMs)) ? Math.max(200, Number(opts.hedgeDelayMs)) : 2200;
     return new Promise((resolve, reject) => {
       let launched = 0;
       let settled = 0;
@@ -170,7 +184,7 @@
         const host = order[idx];
         const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
         if (ac) controllers.push(ac);
-        const perTryTimeout = idx === 0 ? (opts.timeoutMs || 14000) : Math.max(10000, opts.timeoutMs || 12000);
+        const perTryTimeout = idx === 0 ? (opts.timeoutMs || 9000) : Math.max(7000, opts.timeoutMs || 8000);
 
         requestJson(`${host}${pathAndQuery}`, { ...opts, exchange, timeoutMs: perTryTimeout, signal: ac?.signal })
           .then(data => {
@@ -188,7 +202,11 @@
             settled++;
             lastErr = err;
             const hostName = host.replace(/^https?:\/\//, '');
-            const tag = err?.status ? String(err.status) : (err?.code === 'TIMEOUT' ? '超时' : '连接失败');
+            const tag = err?.code === 'INVALID_JSON'
+              ? '非JSON/风控'
+              : (err?.code === 'API_ERROR'
+                ? 'API报错'
+                : (err?.status ? String(err.status) : (err?.code === 'TIMEOUT' ? '超时' : '连接失败')));
             hostFailures.push(`${hostName}(${tag})`);
             if (err?.code === 'GEO_BLOCKED_451') err451 = err;
             if (err?.code === 'RATE_LIMIT') {
@@ -650,15 +668,27 @@
   ];
 
   async function fetchOkxTopFallbackTickers(opts = {}) {
+    // 先仅探测 2 条 350B 超小请求，若双双不通立刻放弃，绝不对死节点发 40 条请求卡死骨架屏！
+    const probeOpts = { ...opts, timeoutMs: 4000, hedgeDelayMs: 1200 };
+    const probes = await Promise.all([
+      requestExchangeJson('okx', '/api/v5/market/ticker?instId=BTC-USDT-SWAP', probeOpts).catch(() => null),
+      requestExchangeJson('okx', '/api/v5/market/ticker?instId=NVDA-USDT-SWAP', probeOpts).catch(() => null),
+    ]);
     const out = [];
-    const queue = TOP_FALLBACK_COINS.map(c => `${c}-USDT-SWAP`);
+    for (const p of probes) {
+      if (Array.isArray(p?.data) && p.data[0]) out.push(p.data[0]);
+    }
+    if (!out.length) return { code: '0', data: [] };
+
+    const seen = new Set(out.map(x => x.instId));
+    const queue = TOP_FALLBACK_COINS.map(c => `${c}-USDT-SWAP`).filter(id => !seen.has(id));
     const workers = Array.from({ length: 6 }, async () => {
       while (queue.length) {
         const instId = queue.shift();
         try {
           const raw = await requestExchangeJson('okx', `/api/v5/market/ticker?instId=${encodeURIComponent(instId)}`, {
             ...opts,
-            timeoutMs: 6000,
+            timeoutMs: 4500,
           });
           if (Array.isArray(raw?.data) && raw.data[0]) out.push(raw.data[0]);
         } catch {}
@@ -666,6 +696,54 @@
     });
     await Promise.all(workers);
     return { code: '0', data: out };
+  }
+
+  // 一键探测三大交易所所有官方域名连通性、HTTP 状态码与耗时（便于手机端定位直连/代理/地区限制问题）
+  async function diagnoseConnectivity(opts = {}) {
+    const probes = [
+      {
+        exchange: 'hyperliquid',
+        label: 'HL api.hyperliquid.xyz',
+        url: 'https://api.hyperliquid.xyz/info',
+        method: 'POST',
+        body: { type: 'metaAndAssetCtxs', dex: 'xyz' },
+      },
+      ...EXCHANGE_HOSTS.okx.map(h => ({
+        exchange: 'okx',
+        label: `OKX ${h.replace(/^https?:\/\//, '')}`,
+        url: `${h}/api/v5/market/ticker?instId=NVDA-USDT-SWAP`,
+        method: 'GET',
+      })),
+      ...EXCHANGE_HOSTS.binance.map(h => ({
+        exchange: 'binance',
+        label: `BN ${h.replace(/^https?:\/\//, '')}`,
+        url: `${h}/fapi/v1/ticker/24hr?symbol=NVDAUSDT`,
+        method: 'GET',
+      })),
+    ];
+    return Promise.all(probes.map(async p => {
+      const t0 = Date.now();
+      try {
+        await requestJson(p.url, {
+          ...opts,
+          exchange: p.exchange,
+          method: p.method,
+          body: p.body,
+          timeoutMs: 5500,
+        });
+        return { exchange: p.exchange, label: p.label, ok: true, status: 200, code: 'OK', ms: Date.now() - t0 };
+      } catch (err) {
+        return {
+          exchange: p.exchange,
+          label: p.label,
+          ok: false,
+          status: err?.status || 0,
+          code: err?.code || 'ERR',
+          message: err?.message || '失败',
+          ms: Date.now() - t0,
+        };
+      }
+    }));
   }
 
   // ---- 统一 REST 调用（行情主包优先独占带宽，元数据与资金费延后无阻塞水合） ----
@@ -704,6 +782,9 @@
           throw err;
         }
       }
+      if (!Array.isArray(raw?.data) || raw.data.length === 0) {
+        throw makeExchangeError('EMPTY_RESPONSE', 'okx', 'OKX 返回空行情列表，请稍后重试或切换网络节点');
+      }
       // 仅在行情返回后才后台水合 instruments，并用极短宽限窗兼顾快网/缓存/单测
       const instMap = loadPersistedMeta('okx')
         || await waitWithGrace(startMetaHydration('okx', opts), opts.metaWaitMs ?? 150);
@@ -716,9 +797,9 @@
         tk = await requestExchangeJson('binance', '/fapi/v1/ticker/24hr', opts);
       } catch (err) {
         if (err?.code !== 'GEO_BLOCKED_451' && err?.code !== 'RATE_LIMIT') {
-          // 大包超时/失败时自动降级到 51KB 的轻量价格接口 /fapi/v1/ticker/price
+          // 大包超时/失败时自动降级到 51KB 的轻量价格接口 /fapi/v1/ticker/price（短超时防卡死）
           try {
-            const pxRows = await requestExchangeJson('binance', '/fapi/v1/ticker/price', { ...opts, timeoutMs: 10000 });
+            const pxRows = await requestExchangeJson('binance', '/fapi/v1/ticker/price', { ...opts, timeoutMs: 5500, hedgeDelayMs: 1500 });
             if (Array.isArray(pxRows) && pxRows.length > 0) {
               tk = pxRows.map(r => ({
                 symbol: r.symbol,
@@ -735,6 +816,9 @@
         } else {
           throw err;
         }
+      }
+      if (!Array.isArray(tk) || tk.length === 0) {
+        throw makeExchangeError('EMPTY_RESPONSE', 'binance', 'Binance 返回空行情列表，请检查网络节点或配置代理');
       }
 
       const graceMs = opts.metaWaitMs ?? 150;
@@ -1366,6 +1450,7 @@
     fetchMarkCandles,
     fetchReconcileBars,
     fetchFundingHistory,
+    diagnoseConnectivity,
     LiveFeedClient,
   };
 

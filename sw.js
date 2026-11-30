@@ -1,6 +1,6 @@
 // apps/perpsim-mobile/sw.js
 // 永续模拟 PWA Service Worker：按注册 scope 隔离缓存、原子版本壳升级、绝对放行所有交易所与代理请求
-const BUILD_REV = '20261130-8';
+const BUILD_REV = '20261130-9';
 const CACHE_PREFIX = 'perpsim-shell:';
 const SHELL_ASSETS = [
   './',
@@ -89,7 +89,8 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
       const cache = await caches.open(cacheNameForScope(scopePath));
       const fetchFresh = () => new Promise((resolve, reject) => {
         const tm = setTimeout(() => reject(new Error('net timeout')), 2500);
-        fetch(req, { cache: 'no-cache' })
+        // 传入 req.url 而非 navigate Request 对象，避免部分 Safari 版本对 navigate + RequestInit 抛异常
+        fetch(req.url, { cache: 'no-cache' })
           .then(res => {
             clearTimeout(tm);
             if (res && res.ok) {

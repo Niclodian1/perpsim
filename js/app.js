@@ -9,7 +9,7 @@
   const ChartMod = window.PerpChart;
   const M = window.PerpMotion;
 
-  const APP_BUILD_REV = '20261130-8';
+  const APP_BUILD_REV = '20261130-9';
   const MARKET_PAGE_SIZE = 20;
   const TAB_ORDER = ['markets', 'trade', 'positions', 'review'];
   const SUBTAB_ORDER = ['stats', 'trades', 'funding', 'settings'];
@@ -75,6 +75,8 @@
   let marketVisibleLimit = MARKET_PAGE_SIZE;
   let marketFilteredItems = [];
   let marketLoadObserver = null;
+  let lastDiagResults = null;
+  let diagRunning = false;
   let activeSheet = null;
   let sheetPosId = null;
   let sheetSessionSeq = 0;
@@ -637,6 +639,9 @@
         },
       });
       if (marketFetchSeq[exchange] !== seq) return;
+      if (!Array.isArray(list) || !list.length) {
+        throw new Error('接口返回空合约列表，请点「网络诊断」检查连通性');
+      }
       marketLoading[exchange] = false;
       marketCatalog[exchange] = list;
       const heldSyms = new Set(state.positions.filter(p => p.exchange === exchange).map(p => p.symbol));
@@ -789,6 +794,66 @@
     }
   }
 
+  function buildDiagSummaryText(results) {
+    const proxyOn = !!String(state.cfg?.proxyBaseUrl || '').trim();
+    const lines = [
+      `PerpSim v${APP_BUILD_REV} | 代理:${proxyOn ? '已配置' : '直连'} | UA:${navigator.userAgent.slice(0, 60)}`,
+      ...(results || []).map(r => {
+        const st = r.ok ? `OK 200 (${r.ms}ms)` : `FAIL ${r.status || r.code} (${r.ms}ms)`;
+        return `${r.label}: ${st}`;
+      }),
+    ];
+    return lines.join('\n');
+  }
+
+  function renderDiagInto(el) {
+    if (!el) return;
+    if (diagRunning) {
+      el.classList.remove('hidden');
+      el.innerHTML = '<div class="muted">正在并行探测 Hyperliquid / OKX / Binance 全部官方域名…</div>';
+      return;
+    }
+    if (!lastDiagResults) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      return;
+    }
+    el.classList.remove('hidden');
+    const rowsHtml = lastDiagResults.map(r => {
+      const tag = r.ok
+        ? `<span class="up num">✓ 200 · ${r.ms}ms</span>`
+        : `<span class="down num">✗ ${escHtml(r.status ? `HTTP ${r.status}` : (r.code === 'TIMEOUT' ? '超时' : (r.code === 'INVALID_JSON' ? '风控/非JSON' : '被拦截/连不通')))} · ${r.ms}ms</span>`;
+      return `<div class="diag-row"><span>${escHtml(r.label)}</span>${tag}</div>`;
+    }).join('');
+    el.innerHTML = `${rowsHtml}<div class="diag-foot"><span>v${APP_BUILD_REV}${state.cfg?.proxyBaseUrl ? ' · 已配代理' : ' · 直连'}</span><button type="button" class="link-btn" data-copy-diag="1">复制诊断</button></div>`;
+  }
+
+  async function runConnectivityDiagnostic(targetEl) {
+    if (diagRunning || typeof Hub.diagnoseConnectivity !== 'function') return;
+    diagRunning = true;
+    renderDiagInto(targetEl);
+    try {
+      lastDiagResults = await Hub.diagnoseConnectivity(apiOpts());
+    } finally {
+      diagRunning = false;
+      renderDiagInto(targetEl);
+      const other = targetEl?.id === 'marketDiagBox' ? $('settingsDiagBox') : $('marketDiagBox');
+      if (other && !other.classList.contains('hidden')) renderDiagInto(other);
+    }
+  }
+
+  function copyDiagResults() {
+    if (!lastDiagResults) return;
+    const text = buildDiagSummaryText(lastDiagResults);
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text)
+        .then(() => showToast('已复制诊断结果，发给助手即可精准定位', { tone: 'ok' }))
+        .catch(() => showToast(text, { tone: 'info', duration: 5000 }));
+    } else {
+      showToast('已生成诊断信息，可直接截图反馈', { tone: 'info' });
+    }
+  }
+
   function renderMarketList(resetPage = true) {
     document.querySelectorAll('#marketExSeg .seg-btn').forEach(btn => {
       const act = btn.dataset.ex === marketExchangeTab;
@@ -815,10 +880,13 @@
         <span>${escHtml(err)}</span>
         <div class="alert-cta-row">
           <button type="button" class="alert-btn" data-retry-markets="1">重新加载</button>
+          <button type="button" class="alert-btn" data-run-diag="1">网络诊断</button>
           ${showHlBtn ? '<button type="button" class="alert-btn" data-switch-ex="hyperliquid">切到 Hyperliquid</button>' : ''}
           <button type="button" class="link-btn" data-jump-proxy="1">配置代理 →</button>
         </div>
+        <div id="marketDiagBox" class="diag-box hidden"></div>
       `;
+      if (diagRunning || lastDiagResults) renderDiagInto($('marketDiagBox'));
     } else {
       alertEl.className = 'inline-alert hidden';
       alertEl.textContent = '';
@@ -1831,8 +1899,10 @@
         </div>
         <div class="btn-row">
           <button type="button" class="action-btn" id="btnManualReconcile">同步最新行情与资金费</button>
-          <button type="button" class="action-btn" id="btnForceReloadApp" style="flex:0 0 auto;padding:0 12px">检查更新</button>
+          <button type="button" class="action-btn" id="btnDiagSettings" style="flex:0 0 auto;padding:0 11px">网络诊断</button>
+          <button type="button" class="action-btn" id="btnForceReloadApp" style="flex:0 0 auto;padding:0 11px">检查更新</button>
         </div>
+        <div id="settingsDiagBox" class="diag-box hidden"></div>
       </div>
 
       <div class="disclosure-card">
@@ -2018,6 +2088,11 @@
         showToast('所有持仓已与最新实盘行情对齐', { tone: 'ok' });
       }
     });
+    $('btnDiagSettings')?.addEventListener('click', () => runConnectivityDiagnostic($('settingsDiagBox')));
+    $('settingsDiagBox')?.addEventListener('click', e => {
+      if (e.target.closest('[data-copy-diag]')) copyDiagResults();
+    });
+    if (lastDiagResults) renderDiagInto($('settingsDiagBox'));
     $('btnForceReloadApp')?.addEventListener('click', async () => {
       showToast('正在刷新合约缓存与检查新版…', { tone: 'info' });
       try { Hub.resetRuntimeCaches?.(); } catch {}
@@ -3631,6 +3706,14 @@
     });
     $('btnRefreshMarkets').addEventListener('click', () => ensureMarketsLoaded(marketExchangeTab, { force: true, silent: false }));
     $('marketAlert').addEventListener('click', e => {
+      if (e.target.closest('[data-copy-diag]')) {
+        copyDiagResults();
+        return;
+      }
+      if (e.target.closest('[data-run-diag]')) {
+        runConnectivityDiagnostic($('marketDiagBox'));
+        return;
+      }
       if (e.target.closest('[data-retry-markets]')) {
         ensureMarketsLoaded(marketExchangeTab, { force: true, silent: false });
         return;
