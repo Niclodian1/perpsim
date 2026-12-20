@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#090d14" id="metaThemeColor" />
+  <meta name="theme-color" content="#090c10" id="metaThemeColor" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="永续模拟" />
@@ -44,12 +44,19 @@
       </div>
     </div>
 
-    <!-- 点图选价提示条（平滑 Grid 展开/收起） -->
+    <!-- 点图选价提示条（平滑 Grid 展开/收起，支持三线快捷吸附与图上拖拽） -->
     <div id="pickBanner" class="collapse-wrap" data-expanded="false" role="status">
       <div class="collapse-inner">
-        <div class="banner banner-pick">
-          <div class="banner-body" id="pickBannerText">点击 K 线图任意价格位设为止损价</div>
-          <button type="button" class="banner-close" id="btnCancelPick">取消</button>
+        <div class="banner banner-pick banner-pick-col">
+          <div class="banner-pick-top">
+            <div class="banner-body" id="pickBannerText">点击或拖动图上三线设为止损价</div>
+            <button type="button" class="banner-close" id="btnCancelPick">取消</button>
+          </div>
+          <div class="stop-tiers stop-tiers-compact" id="pickStopTiers" role="group" aria-label="三线止损快捷吸附">
+            <button type="button" class="stop-tier-btn" data-stop-tier="bar" style="--st-c:#f59e0b"><span class="st-head"><span class="st-dot"></span><span class="st-name">本根</span></span><span class="st-pct num" data-st-pct="bar">—</span></button>
+            <button type="button" class="stop-tier-btn" data-stop-tier="swing" style="--st-c:#0ea5e9"><span class="st-head"><span class="st-dot"></span><span class="st-name">波段</span></span><span class="st-pct num" data-st-pct="swing">—</span></button>
+            <button type="button" class="stop-tier-btn" data-stop-tier="atr" style="--st-c:#a855f7"><span class="st-head"><span class="st-dot"></span><span class="st-name">1.5×ATR</span></span><span class="st-pct num" data-st-pct="atr">—</span></button>
+          </div>
         </div>
       </div>
     </div>
@@ -119,12 +126,12 @@
             <button type="button" class="ov-btn active" data-ov="ma">MA</button>
             <button type="button" class="ov-btn active" data-ov="vol">VOL</button>
             <button type="button" class="ov-btn" data-ov="macd">MACD</button>
+            <button type="button" class="ov-btn" data-ov="stops" title="在图上叠加三线止损参考（本根 / 波段 / 1.5×ATR）">三线</button>
           </div>
         </div>
 
-        <div class="chart-legend num" id="chartLegend">加载实时 K 线中…</div>
-
         <div class="chart-wrap" id="chartWrap">
+          <div class="chart-legend num" id="chartLegend">加载实时 K 线中…</div>
           <div class="chart-progress hidden" id="chartProgress" aria-hidden="true"></div>
           <div id="chartMain" class="chart-pane chart-main"></div>
           <div id="chartVol" class="chart-pane chart-vol"></div>
@@ -132,14 +139,192 @@
           <div id="chartEmpty" class="chart-overlay hidden"></div>
         </div>
 
-        <!-- 当前品种持仓迷你条（平滑展开/收起，支持多仓聚合） -->
+        <!-- 非遮挡底部停靠开仓栏（同步复盘模式：推挤主图零遮挡 + 图上直拖三线 + 展开更多） -->
+        <section id="quickOrderDock" class="qo hidden" data-open="false" data-side="多" data-more="false" aria-label="快捷开仓">
+          <div class="qo-handle-bar" id="qoHandleBar" aria-hidden="true"><span class="qo-handle-pill"></span></div>
+          <div class="qo-head">
+            <div class="qo-dir-seg" id="ordDirSwitch" data-side="多" role="group" aria-label="方向">
+              <button type="button" class="qo-dir-btn long active" id="ordSideLong" data-side="多">做多</button>
+              <button type="button" class="qo-dir-btn short" id="ordSideShort" data-side="空">做空</button>
+            </div>
+            <div class="qo-stop-tiers" id="ordStopTiers" role="group" aria-label="三线止损快捷档位">
+              <button type="button" class="qo-tier-btn" data-stop-tier="bar" style="--st-c:#f59e0b"><span class="st-dot"></span><span class="qo-tier-name">本根</span><span class="qo-tier-pct num" data-st-pct="bar"></span></button>
+              <button type="button" class="qo-tier-btn" data-stop-tier="swing" style="--st-c:#0ea5e9"><span class="st-dot"></span><span class="qo-tier-name">波段</span><span class="qo-tier-pct num" data-st-pct="swing"></span></button>
+              <button type="button" class="qo-tier-btn" data-stop-tier="atr" style="--st-c:#a855f7"><span class="st-dot"></span><span class="qo-tier-name">ATR</span><span class="qo-tier-pct num" data-st-pct="atr"></span></button>
+            </div>
+            <button type="button" class="qo-more-btn" id="btnQoMore" aria-expanded="false">更多 ▾</button>
+          </div>
+          <div class="qo-strip">
+            <div class="qo-lev-pills" id="ordQuickLev" role="group" aria-label="快捷杠杆">
+              <button type="button" class="qo-pill" data-qlev="1">1x</button>
+              <button type="button" class="qo-pill" data-qlev="3">3x</button>
+              <button type="button" class="qo-pill active" data-qlev="5">5x</button>
+              <button type="button" class="qo-pill" data-qlev="10">10x</button>
+              <button type="button" class="qo-pill" data-qlev="20">20x</button>
+            </div>
+            <button type="button" class="qo-pill qo-pill-mode num" id="btnQoModePill" title="点击展开更多调整定仓模式与风险">🎯 1%风险</button>
+            <button type="button" class="qo-pill qo-pill-tag" id="btnQoTagPill" title="设置入场复盘标签">+ 标签</button>
+          </div>
+          <div class="qo-meta num" id="qoMetaBar">
+            <span class="qo-meta-item" id="qoMetaStop">止损 —</span>
+            <span class="qo-meta-sep">·</span>
+            <span class="qo-meta-item" id="qoMetaRisk">亏 —</span>
+            <span class="qo-meta-sep">·</span>
+            <span class="qo-meta-item" id="qoMetaLiq">强平 —</span>
+          </div>
+          <!-- 稳定预警槽位（跳价不销毁按钮，保留一键降杠杆 / 收窄止损交互） -->
+          <div class="qo-alert-slot hidden" id="qoAlertSlot">
+            <div class="qo-alert-msg" id="qoAlertMsg"></div>
+            <div class="qo-alert-acts">
+              <button type="button" class="alert-btn hidden" id="btnQoSafeLev" data-apply-safe-lev="">一键降至 —</button>
+              <button type="button" class="alert-btn alert-btn-danger hidden" id="btnQoSafeStop" data-apply-safe-stop="">一键收窄止损</button>
+            </div>
+          </div>
+          <!-- 行内展开「更多 ▾」抽屉（上方 K 线与三线依然可视可拖） -->
+          <div id="qoMoreDrawer" class="qo-more-drawer hidden">
+            <div class="qo-more-inner">
+              <div class="mode-switch seg-control" id="ordModeSwitch">
+                <button type="button" class="mode-btn active" id="ordModeRisk" data-mode="risk">按风险定仓（推荐）</button>
+                <button type="button" class="mode-btn" id="ordModeMargin" data-mode="margin">按保证金开仓</button>
+              </div>
+              <div class="form-block">
+                <div class="form-row-head">
+                  <label class="form-label" for="ordLevInput">逐仓杠杆</label>
+                  <span class="form-hint num" id="ordLevHint">单边费率 0.055%</span>
+                </div>
+                <div class="chip-row" id="ordLevChips">
+                  <button type="button" class="mini-chip" data-lev="1">1x</button>
+                  <button type="button" class="mini-chip" data-lev="2">2x</button>
+                  <button type="button" class="mini-chip" data-lev="3">3x</button>
+                  <button type="button" class="mini-chip active" data-lev="5">5x</button>
+                  <button type="button" class="mini-chip" data-lev="10">10x</button>
+                  <button type="button" class="mini-chip" data-lev="20">20x</button>
+                  <input type="number" id="ordLevInput" class="mini-num-input num" min="1" max="125" step="1" value="5" aria-label="自定义杠杆倍数" />
+                </div>
+              </div>
+              <!-- 按风险定仓专用区 -->
+              <div id="ordRiskSection">
+                <div class="form-block">
+                  <div class="form-row-head">
+                    <label class="form-label" for="ordStopInput">止损价（支持上方图上直点/直拖）</label>
+                    <span class="form-hint num" id="orderLivePx">—</span>
+                  </div>
+                  <div class="input-wrap">
+                    <input type="number" id="ordStopInput" class="field-input num" inputmode="decimal" step="any" placeholder="输入止损触发价" />
+                  </div>
+                  <div class="form-hint" id="ordStopSmartHint"></div>
+                  <div class="chip-row" id="ordStopPresets">
+                    <button type="button" class="mini-chip" data-stop-pct="1">1%</button>
+                    <button type="button" class="mini-chip" data-stop-pct="2">2%</button>
+                    <button type="button" class="mini-chip" data-stop-pct="3">3%</button>
+                    <button type="button" class="mini-chip" data-stop-pct="5">5%</button>
+                  </div>
+                </div>
+                <div class="form-block">
+                  <div class="form-row-head">
+                    <label class="form-label" for="ordRiskInput">这笔最多亏（含开平仓费）</label>
+                    <div class="unit-toggle">
+                      <button type="button" class="unit-btn active" id="ordRiskUnitPct" data-unit="pct">按净值 %</button>
+                      <button type="button" class="unit-btn" id="ordRiskUnitUsd" data-unit="usd">按金额 U</button>
+                    </div>
+                  </div>
+                  <input type="number" id="ordRiskInput" class="field-input num" inputmode="decimal" step="any" value="1" />
+                  <div class="chip-row" id="ordRiskChips"></div>
+                </div>
+              </div>
+              <!-- 按保证金开仓专用区 -->
+              <div id="ordMarginSection" class="hidden">
+                <div class="form-block">
+                  <div class="form-row-head">
+                    <label class="form-label" for="ordMarginInput">投入保证金 (U)</label>
+                    <span class="form-hint num" id="ordAvailCashHint">可用余额 —</span>
+                  </div>
+                  <input type="number" id="ordMarginInput" class="field-input num" inputmode="decimal" step="any" placeholder="输入保证金金额" />
+                  <div class="chip-row" id="ordMarginPctChips">
+                    <button type="button" class="mini-chip" data-mpct="10">10%</button>
+                    <button type="button" class="mini-chip" data-mpct="25">25%</button>
+                    <button type="button" class="mini-chip" data-mpct="50">50%</button>
+                    <button type="button" class="mini-chip" data-mpct="95">最大</button>
+                  </div>
+                </div>
+                <div class="form-block">
+                  <div class="form-row-head">
+                    <label class="form-label" for="ordMarginStopInput">止损价（选填，设后自动算盈亏比）</label>
+                  </div>
+                  <input type="number" id="ordMarginStopInput" class="field-input num" inputmode="decimal" step="any" placeholder="留空则暂不设止损（也可直接点上方图）" />
+                  <div class="stop-tiers stop-tiers-compact" id="ordMarginStopTiers" role="group" aria-label="三线止损快捷档位">
+                    <button type="button" class="stop-tier-btn" data-stop-tier="bar" style="--st-c:#f59e0b"><span class="st-head"><span class="st-dot"></span><span class="st-name">本根</span></span><span class="st-pct num" data-st-pct="bar">—</span></button>
+                    <button type="button" class="stop-tier-btn" data-stop-tier="swing" style="--st-c:#0ea5e9"><span class="st-head"><span class="st-dot"></span><span class="st-name">波段</span></span><span class="st-pct num" data-st-pct="swing">—</span></button>
+                    <button type="button" class="stop-tier-btn" data-stop-tier="atr" style="--st-c:#a855f7"><span class="st-head"><span class="st-dot"></span><span class="st-name">1.5×ATR</span></span><span class="st-pct num" data-st-pct="atr">—</span></button>
+                  </div>
+                </div>
+              </div>
+              <!-- 止盈目标 -->
+              <div class="form-block">
+                <div class="form-row-head">
+                  <label class="form-label" for="ordTpInput">止盈目标（选填）</label>
+                  <span class="form-hint num" id="ordTpHint"></span>
+                </div>
+                <div class="chip-row" id="ordTpRRChips">
+                  <button type="button" class="mini-chip active" data-rr="none">暂不设</button>
+                  <button type="button" class="mini-chip" data-rr="1.5">1.5R</button>
+                  <button type="button" class="mini-chip" data-rr="2">2R</button>
+                  <button type="button" class="mini-chip" data-rr="3">3R</button>
+                  <button type="button" class="mini-chip" data-rr="custom">自定义</button>
+                </div>
+                <div id="ordTpInputWrap" class="collapse-wrap" data-expanded="false">
+                  <div class="collapse-inner">
+                    <div style="padding-top:6px">
+                      <input type="number" id="ordTpInput" class="field-input num" inputmode="decimal" step="any" placeholder="输入止盈触发价" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <!-- 完整 4 格预估框 -->
+              <div id="ordPreviewBox" class="preview-box preview-box-order"></div>
+              <!-- 折叠复盘标签与备注 -->
+              <div class="disclosure-card" id="ordTagsCard">
+                <button type="button" class="disclosure-head" id="btnToggleOrdTags" aria-expanded="false">
+                  <div class="disclosure-title-wrap">
+                    <span class="disclosure-title">复盘标签与备注（选填）</span>
+                    <span class="disclosure-summary" id="ordTagsSummary">自动识别中…</span>
+                  </div>
+                  <svg class="ui-ico disclosure-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.2 8 9.8l3.5-3.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <div id="ordTagsBody" class="collapse-wrap" data-expanded="false">
+                  <div class="collapse-inner">
+                    <div class="disclosure-content">
+                      <div class="form-block">
+                        <span class="form-label">大趋势环境（已按 MA120 自动识别）</span>
+                        <div class="tag-cloud" id="ordMarketTags"></div>
+                      </div>
+                      <div class="form-block">
+                        <span class="form-label">入场理由（方便后续复盘）</span>
+                        <div class="tag-cloud" id="ordEntryTags"></div>
+                      </div>
+                      <div class="form-block">
+                        <input type="text" id="ordNoteInput" class="field-input" maxlength="200" placeholder="补充开单计划或备注（选填）" />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="qo-actions">
+            <button type="button" class="qo-cancel-btn" id="btnQoCancel">取消</button>
+            <button type="button" class="qo-submit-btn long" id="btnConfirmOrder">确认市价做多</button>
+          </div>
+        </section>
+
+        <!-- 当前品种持仓迷你条（平滑展开/收起，支持点击呼出快捷仓位减/平浮层） -->
         <div id="symPosMiniWrap" class="collapse-wrap" data-expanded="false">
           <div class="collapse-inner">
             <div id="symPosMini" class="sym-pos-mini"></div>
           </div>
         </div>
 
-        <!-- 单手底部交易栏（空仓时自动隐藏保本列，做多/做空舒展 50%/50%） -->
+        <!-- 单手底部交易栏（空仓 50%/50% 做多/做空；持仓第 3 位动态切换 🛡保本 / 减·平(N)） -->
         <div class="trade-dock" id="tradeDock" data-has-pos="false">
           <button type="button" class="dock-btn dock-long" id="btnOpenLong">
             <span class="dock-main">市价做多</span>
@@ -150,7 +335,7 @@
             <span class="dock-sub num" id="dockShortPx">—</span>
           </button>
           <div class="dock-be-slot" id="dockBeSlot">
-            <button type="button" class="dock-btn dock-be" id="btnDockBe" disabled title="将所有满足条件且未保本的持仓止损推至保本位">
+            <button type="button" class="dock-btn dock-be" id="btnDockBe" disabled title="有可保本仓位时一键推保本，否则呼出快捷减/平浮层">
               <span class="dock-main" id="dockBeMain">一键保本</span>
               <span class="dock-sub num" id="dockBeSub">浮盈后可用</span>
             </button>
@@ -206,165 +391,12 @@
     </nav>
   </div>
 
+  <!-- 快捷仓位减仓 / 保本 / 全平浮层（同步复盘模式 openQuickPosPop，毛玻璃不遮主图） -->
+  <div id="quickPosPop" class="quick-pos-pop hidden" role="dialog" aria-label="快捷仓位操作"></div>
+
   <!-- 通用抽屉遮罩 -->
   <div id="sheetBackdrop" class="sheet-backdrop hidden" data-open="false"></div>
 
-  <!-- 抽屉 1: 开仓表单（主路径一屏可见 + 吸底提交栏 + 可折叠复盘标签） -->
-  <section id="sheetOrder" class="sheet hidden" data-open="false" inert role="dialog" aria-modal="true" aria-labelledby="orderSheetTitle">
-    <div class="sheet-handle" aria-hidden="true"></div>
-    <div class="sheet-head">
-      <h2 id="orderSheetTitle" class="sheet-title">市价开仓</h2>
-      <div class="sheet-head-right">
-        <span class="num sheet-px-badge" id="orderLivePx">—</span>
-        <button type="button" class="sheet-close" data-close-sheet aria-label="关闭">✕</button>
-      </div>
-    </div>
-    <div class="sheet-body sheet-body-order">
-      <div class="order-col-main">
-        <div class="dir-switch seg-control" id="ordDirSwitch" data-side="多">
-          <button type="button" class="dir-btn dir-long active" id="ordSideLong" data-side="多">↗ 做多</button>
-          <button type="button" class="dir-btn dir-short" id="ordSideShort" data-side="空">↘ 做空</button>
-        </div>
-
-        <div class="mode-switch seg-control" id="ordModeSwitch">
-          <button type="button" class="mode-btn active" id="ordModeRisk" data-mode="risk">按风险定仓（推荐）</button>
-          <button type="button" class="mode-btn" id="ordModeMargin" data-mode="margin">按保证金开仓</button>
-        </div>
-
-        <!-- 杠杆行 -->
-        <div class="form-block">
-          <div class="form-row-head">
-            <label class="form-label" for="ordLevInput">逐仓杠杆</label>
-            <span class="form-hint num" id="ordLevHint">单边费率 0.055%</span>
-          </div>
-          <div class="chip-row" id="ordLevChips">
-            <button type="button" class="mini-chip" data-lev="1">1x</button>
-            <button type="button" class="mini-chip" data-lev="2">2x</button>
-            <button type="button" class="mini-chip" data-lev="3">3x</button>
-            <button type="button" class="mini-chip active" data-lev="5">5x</button>
-            <button type="button" class="mini-chip" data-lev="10">10x</button>
-            <button type="button" class="mini-chip" data-lev="20">20x</button>
-            <input type="number" id="ordLevInput" class="mini-num-input num" min="1" max="125" step="1" value="5" aria-label="自定义杠杆倍数" />
-          </div>
-        </div>
-
-        <!-- 按风险定仓专用区 -->
-        <div id="ordRiskSection">
-          <div class="form-block">
-            <div class="form-row-head">
-              <label class="form-label" for="ordStopInput">止损价（必填）</label>
-              <button type="button" class="link-btn" id="btnPickStopOnChart">⌖ 点图选价</button>
-            </div>
-            <div class="input-wrap">
-              <input type="number" id="ordStopInput" class="field-input num" inputmode="decimal" step="any" placeholder="输入止损触发价" />
-            </div>
-            <div class="form-hint" id="ordStopSmartHint"></div>
-            <div class="chip-row" id="ordStopPresets">
-              <button type="button" class="mini-chip" data-stop-pct="1">1%</button>
-              <button type="button" class="mini-chip" data-stop-pct="2">2%</button>
-              <button type="button" class="mini-chip" data-stop-pct="3">3%</button>
-              <button type="button" class="mini-chip" data-stop-pct="5">5%</button>
-              <button type="button" class="mini-chip" data-stop-swing="1" id="btnOrdStopSwing">近10根低点</button>
-            </div>
-          </div>
-
-          <div class="form-block">
-            <div class="form-row-head">
-              <label class="form-label" for="ordRiskInput">这笔最多亏（含开平仓费）</label>
-              <div class="unit-toggle">
-                <button type="button" class="unit-btn active" id="ordRiskUnitPct" data-unit="pct">按净值 %</button>
-                <button type="button" class="unit-btn" id="ordRiskUnitUsd" data-unit="usd">按金额 U</button>
-              </div>
-            </div>
-            <input type="number" id="ordRiskInput" class="field-input num" inputmode="decimal" step="any" value="1" />
-            <div class="chip-row" id="ordRiskChips"></div>
-          </div>
-        </div>
-
-        <!-- 按保证金开仓专用区 -->
-        <div id="ordMarginSection" class="hidden">
-          <div class="form-block">
-            <div class="form-row-head">
-              <label class="form-label" for="ordMarginInput">投入保证金 (U)</label>
-              <span class="form-hint num" id="ordAvailCashHint">可用余额 —</span>
-            </div>
-            <input type="number" id="ordMarginInput" class="field-input num" inputmode="decimal" step="any" placeholder="输入保证金金额" />
-            <div class="chip-row" id="ordMarginPctChips">
-              <button type="button" class="mini-chip" data-mpct="10">10%</button>
-              <button type="button" class="mini-chip" data-mpct="25">25%</button>
-              <button type="button" class="mini-chip" data-mpct="50">50%</button>
-              <button type="button" class="mini-chip" data-mpct="95">最大</button>
-            </div>
-          </div>
-          <div class="form-block">
-            <div class="form-row-head">
-              <label class="form-label" for="ordMarginStopInput">止损价（选填，设后自动算盈亏比）</label>
-              <button type="button" class="link-btn" id="btnPickMarginStop">⌖ 点图选价</button>
-            </div>
-            <input type="number" id="ordMarginStopInput" class="field-input num" inputmode="decimal" step="any" placeholder="留空则暂不设止损" />
-          </div>
-        </div>
-      </div>
-
-      <div class="order-col-side">
-        <!-- 实时预估框（定高防跳动，内置强平早于止损一键降杠杆） -->
-        <div id="ordPreviewBox" class="preview-box preview-box-order"></div>
-
-        <!-- 单行轻止盈（点自定义再展开输入框） -->
-        <div class="form-block">
-          <div class="form-row-head">
-            <label class="form-label" for="ordTpInput">止盈目标（选填）</label>
-            <span class="form-hint num" id="ordTpHint"></span>
-          </div>
-          <div class="chip-row" id="ordTpRRChips">
-            <button type="button" class="mini-chip active" data-rr="none">暂不设</button>
-            <button type="button" class="mini-chip" data-rr="1.5">1.5R</button>
-            <button type="button" class="mini-chip" data-rr="2">2R</button>
-            <button type="button" class="mini-chip" data-rr="3">3R</button>
-            <button type="button" class="mini-chip" data-rr="custom">自定义</button>
-          </div>
-          <div id="ordTpInputWrap" class="collapse-wrap" data-expanded="false">
-            <div class="collapse-inner">
-              <div style="padding-top:6px">
-                <input type="number" id="ordTpInput" class="field-input num" inputmode="decimal" step="any" placeholder="输入止盈触发价" />
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 折叠复盘标签与备注（默认收起，标题展示 MA120 自动识别摘要） -->
-        <div class="disclosure-card">
-          <button type="button" class="disclosure-head" id="btnToggleOrdTags" aria-expanded="false">
-            <div class="disclosure-title-wrap">
-              <span class="disclosure-title">复盘标签与备注（选填）</span>
-              <span class="disclosure-summary" id="ordTagsSummary">自动识别中…</span>
-            </div>
-            <svg class="ui-ico disclosure-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.2 8 9.8l3.5-3.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
-          <div id="ordTagsBody" class="collapse-wrap" data-expanded="false">
-            <div class="collapse-inner">
-              <div class="disclosure-content">
-                <div class="form-block">
-                  <span class="form-label">大趋势环境（已按 MA120 自动识别）</span>
-                  <div class="tag-cloud" id="ordMarketTags"></div>
-                </div>
-                <div class="form-block">
-                  <span class="form-label">入场理由（方便后续复盘）</span>
-                  <div class="tag-cloud" id="ordEntryTags"></div>
-                </div>
-                <div class="form-block">
-                  <input type="text" id="ordNoteInput" class="field-input" maxlength="200" placeholder="补充开单计划或备注（选填）" />
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-    <div class="sheet-foot">
-      <button type="button" class="submit-btn submit-long" id="btnConfirmOrder">确认市价做多</button>
-    </div>
-  </section>
 
   <!-- 抽屉 2: 修改止损/止盈 -->
   <section id="sheetLevels" class="sheet hidden" data-open="false" inert role="dialog" aria-modal="true" aria-labelledby="levelsSheetTitle">
@@ -379,13 +411,18 @@
         <div class="form-row-head">
           <label class="form-label" for="lvlStopInput">止损价</label>
           <div class="chip-inline">
-            <button type="button" class="link-btn" id="btnPickLvlStop">⌖ 点图选价</button>
+            <button type="button" class="link-btn" id="btnPickLvlStop">⌖ 点图 / 拖三线</button>
             <button type="button" class="link-btn hidden" id="btnFillBeStop">填入保本价</button>
           </div>
         </div>
         <div class="input-wrap">
           <input type="number" id="lvlStopInput" class="field-input num" inputmode="decimal" step="any" placeholder="留空表示不设止损" />
           <button type="button" class="input-clear hidden" id="btnClearLvlStop" aria-label="清空止损价">✕</button>
+        </div>
+        <div class="stop-tiers hidden" id="lvlStopTiers" role="group" aria-label="三线止损快捷档位">
+          <button type="button" class="stop-tier-btn" data-stop-tier="bar" style="--st-c:#f59e0b"><span class="st-head"><span class="st-dot"></span><span class="st-name">本根</span></span><span class="st-pct num" data-st-pct="bar">—</span></button>
+          <button type="button" class="stop-tier-btn" data-stop-tier="swing" style="--st-c:#0ea5e9"><span class="st-head"><span class="st-dot"></span><span class="st-name">波段</span></span><span class="st-pct num" data-st-pct="swing">—</span></button>
+          <button type="button" class="stop-tier-btn" data-stop-tier="atr" style="--st-c:#a855f7"><span class="st-head"><span class="st-dot"></span><span class="st-name">1.5×ATR</span></span><span class="st-pct num" data-st-pct="atr">—</span></button>
         </div>
         <div class="form-hint" id="lvlStopHint"></div>
       </div>
@@ -498,7 +535,29 @@
     </div>
   </section>
 
-  <!-- 弹簧 Toast 轻提示（支持状态色点 + 可点击撤销按钮） -->
+  <!-- 抽屉 6: 平仓后复盘打标（同步练习模式平仓多维标签卡） -->
+  <section id="sheetPostTag" class="sheet hidden" data-open="false" inert role="dialog" aria-modal="true" aria-labelledby="postTagTitle">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2 id="postTagTitle" class="sheet-title">本笔交易复盘打标</h2>
+      <button type="button" class="sheet-close" data-close-sheet aria-label="跳过">✕</button>
+    </div>
+    <div class="sheet-body">
+      <div id="postTagMeta" class="preview-box post-tag-meta"></div>
+      <div id="postTagSuggestHint" class="form-hint hidden">虚线边框为系统按走势与离场原因提示的客观标签，点选即可确认</div>
+      <div id="postTagGroups" class="post-tag-groups"></div>
+      <div class="form-block">
+        <label class="form-label" for="postTagNoteInput">复盘一句话总结（选填）</label>
+        <input type="text" id="postTagNoteInput" class="field-input" maxlength="240" placeholder="记录执行亮点、情绪波动或改进点…" />
+      </div>
+    </div>
+    <div class="sheet-foot sheet-foot-row">
+      <button type="button" class="action-btn" id="btnPostTagSkip">跳过</button>
+      <button type="button" class="submit-btn submit-primary" id="btnPostTagSave" style="flex:1.4">保存复盘标签</button>
+    </div>
+  </section>
+
+  <!-- 弹簧 Toast 轻提示（支持状态色点 + 可点击撤销/打标按钮） -->
   <div id="toast" class="toast hidden" data-open="false" data-tone="info" role="status" aria-live="polite">
     <span class="toast-dot" aria-hidden="true"></span>
     <span class="toast-msg" id="toastMsg"></span>

@@ -30,6 +30,11 @@
   const metaCache = { okx: null, binance: null };
   const metaInFlight = { okx: null, binance: null };
   const metaListeners = { okx: new Set(), binance: new Set() };
+  let activeHlRpcClient = null;
+
+  function setHyperliquidRpcClient(client) {
+    activeHlRpcClient = client || null;
+  }
 
   // 贵金属 / 能源 / 外汇等大宗商品永续标识集合（用于从 TradFi / HIP-3 中与美股精准区分）
   const COMMODITY_COINS = new Set([
@@ -746,27 +751,108 @@
     }));
   }
 
+  // Hyperliquid /info 优先走已连接的 WebSocket post RPC（零 CORS OPTIONS 预检、零 TLS 握手，单次 RTT 300~650ms）
+  // 首次尚未确认 WS post 支持时并行对冲 HTTP（WS 胜出立刻 abort 慢 HTTP，MockWS/降级场景由 HTTP 毫秒兜底）
+  async function requestHlInfo(payload, opts = {}) {
+    const httpCall = (signalOverride) => requestJson('https://api.hyperliquid.xyz/info', {
+      ...opts,
+      exchange: 'hyperliquid',
+      method: 'POST',
+      body: payload,
+      ...(signalOverride ? { signal: signalOverride } : {}),
+    });
+
+    if (String(opts.proxyBaseUrl || '').trim() || opts.fetchFn || opts.preferHttp) {
+      return httpCall();
+    }
+
+    const rpc = opts.hlRpcClient || activeHlRpcClient;
+    if (!rpc || typeof rpc.postHyperliquidInfo !== 'function') {
+      return httpCall();
+    }
+
+    const rpcTimeout = Math.min(Number(opts.timeoutMs) || 5000, 5000);
+    if (rpc.isHyperliquidOpen?.() && rpc._hlPostSupported === true) {
+      try {
+        return await rpc.postHyperliquidInfo(payload, rpcTimeout);
+      } catch {
+        return httpCall();
+      }
+    }
+
+    if ((rpc.isHyperliquidOpen?.() || rpc.isHyperliquidConnecting?.()) && rpc._hlPostSupported !== false) {
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const wsP = rpc.postHyperliquidInfo(payload, rpcTimeout);
+      const httpP = httpCall(ac?.signal);
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        let fails = 0;
+        let lastErr = null;
+        const onOk = (data, fromWs) => {
+          if (settled) return;
+          settled = true;
+          if (fromWs && ac) {
+            try { ac.abort(); } catch {}
+          }
+          resolve(data);
+        };
+        const onErr = (err) => {
+          if (settled) return;
+          lastErr = err;
+          fails++;
+          if (fails >= 2) {
+            settled = true;
+            reject(lastErr);
+          }
+        };
+        wsP.then(d => onOk(d, true), onErr);
+        httpP.then(d => onOk(d, false), onErr);
+      });
+    }
+
+    return httpCall();
+  }
+
   // ---- 统一 REST 调用（行情主包优先独占带宽，元数据与资金费延后无阻塞水合） ----
   async function fetchMarkets(exchange, opts = {}) {
     if (exchange === 'hyperliquid') {
-      const [mainRaw, xyzRaw] = await Promise.all([
-        requestJson('https://api.hyperliquid.xyz/info', {
-          ...opts, exchange, method: 'POST', body: { type: 'metaAndAssetCtxs' },
-        }),
-        requestJson('https://api.hyperliquid.xyz/info', {
-          ...opts, exchange, method: 'POST', body: { type: 'metaAndAssetCtxs', dex: 'xyz' },
-        }).catch(() => null),
-      ]);
+      const mainP = requestHlInfo({ type: 'metaAndAssetCtxs' }, opts);
+      const xyzP = requestHlInfo({ type: 'metaAndAssetCtxs', dex: 'xyz' }, opts).catch(() => null);
+
+      const mergeHl = (mainList, xyzList) => {
+        if (!xyzList || !xyzList.length) return mainList;
+        const seen = new Set();
+        const merged = [];
+        for (const item of [...mainList, ...xyzList]) {
+          if (seen.has(item.symbol)) continue;
+          seen.add(item.symbol);
+          merged.push(item);
+        }
+        return merged.sort((a, b) => b.vol24hUsd - a.vol24hUsd);
+      };
+
+      if (typeof opts.onExtraMarketsHydrated === 'function') {
+        const mainRaw = await mainP;
+        const mainList = normalizeHlMarkets(mainRaw, '');
+        const xyzQuick = await waitWithGrace(xyzP, opts.xyzGraceMs ?? 150);
+        if (xyzQuick) {
+          return mergeHl(mainList, normalizeHlMarkets(xyzQuick, 'xyz'));
+        }
+        // xyz 尚未返回时先秒出主网 235 个永续，随后后台水合美股/大宗永续不阻塞首屏
+        xyzP.then(xyzRaw => {
+          if (!xyzRaw) return;
+          const xyzList = normalizeHlMarkets(xyzRaw, 'xyz');
+          if (xyzList.length) {
+            try { opts.onExtraMarketsHydrated('hyperliquid', xyzList); } catch {}
+          }
+        }).catch(() => {});
+        return mainList;
+      }
+
+      const [mainRaw, xyzRaw] = await Promise.all([mainP, xyzP]);
       const mainList = normalizeHlMarkets(mainRaw, '');
       const xyzList = xyzRaw ? normalizeHlMarkets(xyzRaw, 'xyz') : [];
-      const seen = new Set();
-      const merged = [];
-      for (const item of [...mainList, ...xyzList]) {
-        if (seen.has(item.symbol)) continue;
-        seen.add(item.symbol);
-        merged.push(item);
-      }
-      return merged.sort((a, b) => b.vol24hUsd - a.vol24hUsd);
+      return mergeHl(mainList, xyzList);
     }
     if (exchange === 'okx') {
       let raw;
@@ -865,9 +951,7 @@
     }
     if (exchange === 'hyperliquid') {
       const dex = sym.includes(':') ? sym.slice(0, sym.indexOf(':')) : '';
-      const raw = await requestJson('https://api.hyperliquid.xyz/info', {
-        ...opts, exchange, method: 'POST', body: dex ? { type: 'metaAndAssetCtxs', dex } : { type: 'metaAndAssetCtxs' },
-      });
+      const raw = await requestHlInfo(dex ? { type: 'metaAndAssetCtxs', dex } : { type: 'metaAndAssetCtxs' }, opts);
       const list = normalizeHlMarkets(raw, dex);
       const hit = list.find(x => x.symbol === sym);
       if (!hit) return null;
@@ -951,13 +1035,15 @@
       let cursor = Math.max(0, Math.floor(startMs));
       let prevLastMs = -1;
       for (let page = 0; page < 4 && cursor <= endMs; page++) {
-        const raw = await requestJson('https://api.hyperliquid.xyz/info', {
-          ...opts, exchange, method: 'POST',
-          body: { type: 'candleSnapshot', req: { coin: sym, interval, startTime: cursor, endTime: Math.floor(endMs) } },
-        });
+        const raw = await requestHlInfo(
+          { type: 'candleSnapshot', req: { coin: sym, interval, startTime: cursor, endTime: Math.floor(endMs) } },
+          opts
+        );
         const batch = normalizeHlCandles(raw);
         if (!batch.length) break;
         bars.push(...batch);
+        // Hyperliquid 单次 candleSnapshot 最多返回 5000 根；未触及上限时已覆盖全区间，绝不发多余第 2 页请求（杜绝非交易时段/时钟偏移双倍耗时）
+        if (!Array.isArray(raw) || raw.length < 4000) break;
         const lastMs = batch[batch.length - 1].time * 1000;
         if (lastMs <= prevLastMs || lastMs + stepMs > endMs) break;
         prevLastMs = lastMs;
@@ -1021,10 +1107,10 @@
       let cursor = from;
       let prevLast = -1;
       for (let page = 0; page < 6 && cursor <= to; page++) {
-        const raw = await requestJson('https://api.hyperliquid.xyz/info', {
-          ...opts, exchange, method: 'POST',
-          body: { type: 'fundingHistory', coin: sym, startTime: cursor, endTime: to },
-        });
+        const raw = await requestHlInfo(
+          { type: 'fundingHistory', coin: sym, startTime: cursor, endTime: to },
+          opts
+        );
         const batch = normalizeHlFunding(raw);
         if (!batch.length) break;
         all.push(...batch);
@@ -1075,13 +1161,108 @@
     return [];
   }
 
-  // ---- 统一实时 WebSocket 管理器（支持多交易所、OKX 443 public+business 双通道、Binance /market/stream、全持仓标记价订阅） ----
+  // ---- 统一实时 WebSocket 管理器（支持多交易所、OKX 443 public+business 双通道、Binance /market/stream、增量订阅零重连） ----
   class LiveFeedClient {
     constructor(handlers = {}) {
       this._h = handlers; // { onTick(exchange, symbol, {lastPx, markPx, fundingRate, chg24hPct, ts}), onCandle(exchange, symbol, tf, bar), onStatus(exchange, status) }
-      this._conns = new Map(); // exchange -> { sockets: Array<{ws, pingTimer, retryTimer, manualClose, confirmed, attempt, kind}> }
+      this._conns = new Map(); // exchange -> { sockets: Array<{ws, pingTimer, retryTimer, manualClose, confirmed, attempt, kind, activeSubs}> }
       this._desired = new Map(); // exchange -> { chart: {symbol, tf}|null, watch: Set<string>, held: Set<string>, sig }
       this._closed = false;
+      this._bnReqId = 1;
+      this._rpcSeq = 1;
+      this._rpcPending = new Map(); // id -> { resolve, reject, timer }
+      this._hlPostSupported = null; // null=待验证, true=已确认支持 WS post RPC, false=不可用
+      this._hlOpenWaiters = [];
+    }
+
+    _getHlSocketConn() {
+      const group = this._conns.get('hyperliquid');
+      if (!group || !group.sockets.length) return null;
+      const conn = group.sockets[0];
+      if (!conn || conn.manualClose || !conn.ws) return null;
+      return conn;
+    }
+
+    isHyperliquidOpen() {
+      const conn = this._getHlSocketConn();
+      return !!(conn && conn.ws.readyState === 1);
+    }
+
+    isHyperliquidConnecting() {
+      const conn = this._getHlSocketConn();
+      return !!(conn && conn.ws.readyState === 0);
+    }
+
+    _flushHlOpenWaiters(ok) {
+      if (!this._hlOpenWaiters.length) return;
+      const list = this._hlOpenWaiters.splice(0, this._hlOpenWaiters.length);
+      for (const fn of list) {
+        try { fn(ok); } catch {}
+      }
+    }
+
+    _rejectAllHlRpc(reason = 'Hyperliquid WS closed') {
+      this._flushHlOpenWaiters(false);
+      if (!this._rpcPending.size) return;
+      const err = makeExchangeError('HL_WS_CLOSED', 'hyperliquid', reason);
+      for (const p of this._rpcPending.values()) {
+        clearTimeout(p.timer);
+        p.reject(err);
+      }
+      this._rpcPending.clear();
+    }
+
+    postHyperliquidInfo(payload, timeoutMs = 4500) {
+      const conn = this._getHlSocketConn();
+      if (!conn || (conn.ws.readyState !== 0 && conn.ws.readyState !== 1)) {
+        return Promise.reject(makeExchangeError('NO_HL_WS', 'hyperliquid', 'Hyperliquid WS 未连接'));
+      }
+      const sendNow = (ws) => new Promise((resolve, reject) => {
+        if (!ws || ws.readyState !== 1) {
+          reject(makeExchangeError('NO_HL_WS', 'hyperliquid', 'Hyperliquid WS 未就绪'));
+          return;
+        }
+        const id = this._rpcSeq++;
+        const timer = setTimeout(() => {
+          if (this._rpcPending.delete(id)) {
+            reject(makeExchangeError('HL_WS_RPC_TIMEOUT', 'hyperliquid', 'Hyperliquid WS RPC 超时'));
+          }
+        }, Math.max(800, Number(timeoutMs) || 4500));
+        this._rpcPending.set(id, { resolve, reject, timer });
+        try {
+          ws.send(JSON.stringify({ method: 'post', id, request: { type: 'info', payload } }));
+        } catch (err) {
+          clearTimeout(timer);
+          this._rpcPending.delete(id);
+          reject(err);
+        }
+      });
+
+      if (conn.ws.readyState === 1) {
+        return sendNow(conn.ws);
+      }
+
+      // 若 WS 正在握手中（冷启动前几百 ms），等 onopen 瞬间立刻发 post RPC
+      return new Promise((resolve, reject) => {
+        let done = false;
+        const waitMs = Math.min(Math.max(500, Number(timeoutMs) || 4500), 2200);
+        const waitTimer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          reject(makeExchangeError('HL_WS_OPEN_TIMEOUT', 'hyperliquid', 'Hyperliquid WS 连接等待超时'));
+        }, waitMs);
+        this._hlOpenWaiters.push(ok => {
+          if (done) return;
+          done = true;
+          clearTimeout(waitTimer);
+          const live = this._getHlSocketConn();
+          if (!ok || !live || live.ws.readyState !== 1) {
+            reject(makeExchangeError('NO_HL_WS', 'hyperliquid', 'Hyperliquid WS 未打开'));
+            return;
+          }
+          sendNow(live.ws).then(resolve, reject);
+        });
+      });
     }
 
     setSubscriptions(plan) {
@@ -1100,17 +1281,142 @@
         const sig = JSON.stringify({ c: chartNorm, w: [...watchSet].sort(), h: [...heldSet].sort() });
         const prev = this._desired.get(ex);
         if (prev && prev.sig === sig && this._conns.has(ex)) continue;
-        this._desired.set(ex, { chart: chartNorm, watch: watchSet, held: heldSet, sig });
+        const nextSpec = { chart: chartNorm, watch: watchSet, held: heldSet, sig };
+        this._desired.set(ex, nextSpec);
+
+        // 若该交易所已有存活连接且通道集合一致，直接在线发送增量 subscribe/unsubscribe，彻底避免断线重连握手
+        const existingGroup = this._conns.get(ex);
+        if (existingGroup && this._canReuseSockets(ex, existingGroup, nextSpec)) {
+          for (const conn of existingGroup.sockets) {
+            if (conn.ws && conn.ws.readyState === 1) {
+              this._syncSocketSubs(ex, conn, nextSpec);
+            }
+          }
+          continue;
+        }
         this._reconnectExchange(ex, 0);
       }
     }
 
+    _canReuseSockets(ex, group, spec) {
+      if (!group || !group.sockets.length) return false;
+      const neededEndpoints = this._buildSocketsSpec(ex, spec);
+      if (neededEndpoints.length !== group.sockets.length) return false;
+      for (let i = 0; i < neededEndpoints.length; i++) {
+        const conn = group.sockets[i];
+        if (conn.kind !== neededEndpoints[i].kind || conn.manualClose) return false;
+        if (!conn.ws || (conn.ws.readyState !== 0 && conn.ws.readyState !== 1)) return false;
+      }
+      return true;
+    }
+
+    _buildDesiredSubMap(ex, kind, spec) {
+      const map = new Map();
+      const markSyms = new Set(spec.held || []);
+      if (spec.chart?.symbol) markSyms.add(normalizeSymbol(ex, spec.chart.symbol));
+
+      if (ex === 'hyperliquid' && kind === 'public') {
+        map.set('allMids:', { type: 'allMids' });
+        const hip3Dexes = new Set();
+        for (const s of spec.watch) {
+          if (s.includes(':')) hip3Dexes.add(s.slice(0, s.indexOf(':')).toLowerCase());
+        }
+        for (const dex of hip3Dexes) {
+          map.set(`allMids:${dex}`, { type: 'allMids', dex });
+        }
+        if (spec.chart) {
+          const interval = HL_TF[spec.chart.tf] || '1h';
+          map.set(`candle:${spec.chart.symbol}:${interval}`, {
+            type: 'candle', coin: spec.chart.symbol, interval,
+          });
+        }
+        for (const coin of [...markSyms].slice(0, 25)) {
+          map.set(`ctx:${coin}`, { type: 'activeAssetCtx', coin });
+        }
+        return map;
+      }
+
+      if (ex === 'okx') {
+        if (kind === 'public') {
+          for (const sym of [...spec.watch].slice(0, 25)) {
+            map.set(`tickers:${sym}`, { channel: 'tickers', instId: sym });
+          }
+          for (const sym of [...markSyms].slice(0, 25)) {
+            map.set(`mark:${sym}`, { channel: 'mark-price', instId: sym });
+            map.set(`fund:${sym}`, { channel: 'funding-rate', instId: sym });
+          }
+        } else if (kind === 'business' && spec.chart) {
+          const ch = `candle${OKX_TF[spec.chart.tf] || '1H'}`;
+          map.set(`${ch}:${spec.chart.symbol}`, { channel: ch, instId: spec.chart.symbol });
+        }
+        return map;
+      }
+
+      if (ex === 'binance' && kind === 'public') {
+        const streams = [];
+        if (spec.chart) {
+          const symL = spec.chart.symbol.toLowerCase();
+          streams.push(`${symL}@kline_${BN_TF[spec.chart.tf] || '1h'}`);
+        }
+        for (const s of spec.watch) {
+          const symL = s.toLowerCase();
+          streams.push(`${symL}@markPrice@1s`);
+          streams.push(`${symL}@miniTicker`);
+        }
+        for (const s of streams.slice(0, 60)) map.set(s, s);
+        return map;
+      }
+
+      return map;
+    }
+
+    _syncSocketSubs(ex, conn, spec) {
+      const ws = conn.ws;
+      if (!ws || ws.readyState !== 1) return;
+      const prevMap = conn.activeSubs || new Map();
+      const nextMap = this._buildDesiredSubMap(ex, conn.kind, spec);
+      const toRemove = [];
+      const toAdd = [];
+      for (const [k, v] of prevMap.entries()) {
+        if (!nextMap.has(k)) toRemove.push(v);
+      }
+      for (const [k, v] of nextMap.entries()) {
+        if (!prevMap.has(k)) toAdd.push(v);
+      }
+      conn.activeSubs = nextMap;
+      if (!toRemove.length && !toAdd.length) return;
+
+      try {
+        if (ex === 'hyperliquid') {
+          for (const sub of toRemove) {
+            ws.send(JSON.stringify({ method: 'unsubscribe', subscription: sub }));
+          }
+          for (const sub of toAdd) {
+            ws.send(JSON.stringify({ method: 'subscribe', subscription: sub }));
+          }
+        } else if (ex === 'okx') {
+          if (toRemove.length) ws.send(JSON.stringify({ op: 'unsubscribe', args: toRemove }));
+          if (toAdd.length) ws.send(JSON.stringify({ op: 'subscribe', args: toAdd }));
+        } else if (ex === 'binance') {
+          if (toRemove.length) {
+            ws.send(JSON.stringify({ method: 'UNSUBSCRIBE', params: toRemove, id: this._bnReqId++ }));
+          }
+          if (toAdd.length) {
+            ws.send(JSON.stringify({ method: 'SUBSCRIBE', params: toAdd, id: this._bnReqId++ }));
+          }
+        }
+      } catch {}
+    }
+
     closeAll() {
       this._closed = true;
+      this._rejectAllHlRpc('LiveFeedClient closed');
+      if (activeHlRpcClient === this) activeHlRpcClient = null;
       for (const ex of [...this._conns.keys()]) this._closeExchange(ex);
     }
 
     _closeExchange(ex) {
+      if (ex === 'hyperliquid') this._rejectAllHlRpc('Hyperliquid exchange closed');
       const group = this._conns.get(ex);
       if (!group) return;
       for (const c of group.sockets) {
@@ -1137,18 +1443,10 @@
       }
       if (ex === 'binance') {
         // Binance USDS-M Futures 公共行情组合流迁移至 /market/stream
-        const streams = [];
-        if (spec.chart) {
-          const symL = spec.chart.symbol.toLowerCase();
-          streams.push(`${symL}@kline_${BN_TF[spec.chart.tf] || '1h'}`);
-        }
-        for (const s of spec.watch) {
-          const symL = s.toLowerCase();
-          streams.push(`${symL}@markPrice@1s`);
-          streams.push(`${symL}@miniTicker`);
-        }
+        const subMap = this._buildDesiredSubMap('binance', 'public', spec);
+        const streams = [...subMap.keys()];
         if (!streams.length) return [];
-        return [{ kind: 'public', url: `wss://fstream.binance.com/market/stream?streams=${streams.slice(0, 60).join('/')}` }];
+        return [{ kind: 'public', url: `wss://fstream.binance.com/market/stream?streams=${streams.join('/')}`, initialSubs: subMap }];
       }
       return [];
     }
@@ -1178,6 +1476,7 @@
         const conn = {
           kind: ep.kind, url: ep.url, ws: null, manualClose: false,
           confirmed: false, attempt: 0, retryTimer: null, pingTimer: null,
+          activeSubs: new Map(), initialSubs: ep.initialSubs || null,
         };
         group.sockets.push(conn);
 
@@ -1185,14 +1484,21 @@
           if (conn.manualClose || this._closed) return;
           if (conn.kind === 'public') this._h.onStatus?.(ex, 'connecting');
           try {
+            const latestSpec = this._desired.get(ex) || spec;
+            const liveEp = ex === 'binance' ? (this._buildSocketsSpec(ex, latestSpec)[0] || ep) : ep;
+            conn.url = liveEp.url;
+            conn.initialSubs = liveEp.initialSubs || null;
             const ws = new root.WebSocket(conn.url);
             conn.ws = ws;
             conn.confirmed = false;
             ws.onopen = () => {
               if (conn.manualClose) { try { ws.close(); } catch {} return; }
               conn.attempt = 0;
-              this._sendSub(ex, conn.kind, ws, spec);
+              const curSpec = this._desired.get(ex) || spec;
+              conn.activeSubs = ex === 'binance' && conn.initialSubs ? new Map(conn.initialSubs) : new Map();
+              this._syncSocketSubs(ex, conn, curSpec);
               if (ex === 'hyperliquid') {
+                this._flushHlOpenWaiters(true);
                 conn.pingTimer = setInterval(() => {
                   if (ws.readyState === 1) try { ws.send(JSON.stringify({ method: 'ping' })); } catch {}
                 }, 25_000);
@@ -1207,7 +1513,8 @@
               if (ev.data === 'pong') return;
               try {
                 const parsed = JSON.parse(ev.data);
-                const outcome = this._handleMessage(ex, parsed, spec);
+                const curSpec = this._desired.get(ex) || spec;
+                const outcome = this._handleMessage(ex, parsed, curSpec);
                 if (outcome === 'error') {
                   if (conn.kind === 'public') this._h.onStatus?.(ex, 'error');
                 } else if (outcome === 'ok' && !conn.confirmed) {
@@ -1217,10 +1524,12 @@
               } catch {}
             };
             ws.onerror = () => {
+              if (ex === 'hyperliquid') this._flushHlOpenWaiters(false);
               if (!conn.manualClose && conn.kind === 'public') this._h.onStatus?.(ex, 'error');
             };
             ws.onclose = () => {
               clearInterval(conn.pingTimer);
+              if (ex === 'hyperliquid') this._rejectAllHlRpc('Hyperliquid WS disconnected');
               if (conn.manualClose || this._closed) return;
               if (conn.kind === 'public') this._h.onStatus?.(ex, 'reconnecting');
               const backoff = Math.min(15_000, 1200 * Math.pow(1.8, conn.attempt++));
@@ -1236,56 +1545,26 @@
       }
     }
 
-    _sendSub(ex, kind, ws, spec) {
-      const markSyms = new Set(spec.held || []);
-      if (spec.chart?.symbol) markSyms.add(normalizeSymbol(ex, spec.chart.symbol));
-
-      if (ex === 'hyperliquid') {
-        ws.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'allMids' } }));
-        // 若关注/持仓/主图含 HIP-3 合约（如 xyz:NVDA），额外订阅对应 dex 的 allMids
-        const hip3Dexes = new Set();
-        for (const s of spec.watch) {
-          if (s.includes(':')) hip3Dexes.add(s.slice(0, s.indexOf(':')).toLowerCase());
-        }
-        for (const dex of hip3Dexes) {
-          ws.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'allMids', dex } }));
-        }
-        if (spec.chart) {
-          ws.send(JSON.stringify({
-            method: 'subscribe',
-            subscription: { type: 'candle', coin: spec.chart.symbol, interval: HL_TF[spec.chart.tf] || '1h' },
-          }));
-        }
-        // 为当前主图与所有持仓币种独立订阅 activeAssetCtx，确保每个持仓都有实时 markPx
-        for (const coin of [...markSyms].slice(0, 25)) {
-          ws.send(JSON.stringify({
-            method: 'subscribe',
-            subscription: { type: 'activeAssetCtx', coin },
-          }));
-        }
-      } else if (ex === 'okx') {
-        const args = [];
-        if (kind === 'public') {
-          for (const sym of [...spec.watch].slice(0, 25)) {
-            args.push({ channel: 'tickers', instId: sym });
-          }
-          // 为当前主图与所有持仓品种订阅 mark-price 与 funding-rate
-          for (const sym of [...markSyms].slice(0, 25)) {
-            args.push({ channel: 'mark-price', instId: sym });
-            args.push({ channel: 'funding-rate', instId: sym });
-          }
-        } else if (kind === 'business' && spec.chart) {
-          args.push({ channel: `candle${OKX_TF[spec.chart.tf] || '1H'}`, instId: spec.chart.symbol });
-        }
-        if (args.length) ws.send(JSON.stringify({ op: 'subscribe', args }));
-      }
-    }
-
     _handleMessage(ex, msg, spec) {
       const now = Date.now();
       if (!msg || typeof msg !== 'object') return 'ignore';
 
       if (ex === 'hyperliquid') {
+        if (msg.channel === 'post' && msg.data && msg.data.id != null) {
+          const pending = this._rpcPending.get(msg.data.id);
+          if (pending) {
+            this._rpcPending.delete(msg.data.id);
+            clearTimeout(pending.timer);
+            const resp = msg.data.response;
+            if (resp && resp.type === 'info' && resp.payload && Object.prototype.hasOwnProperty.call(resp.payload, 'data')) {
+              this._hlPostSupported = true;
+              pending.resolve(resp.payload.data);
+            } else {
+              pending.reject(makeExchangeError('HL_WS_RPC_ERROR', 'hyperliquid', String(resp?.payload || 'Hyperliquid WS RPC 返回错误')));
+            }
+          }
+          return 'ok';
+        }
         if (msg.channel === 'subscriptionResponse') return 'ok';
         if (msg.channel === 'error') return 'error';
         if (msg.channel === 'allMids' && msg.data?.mids) {
@@ -1369,7 +1648,9 @@
         return 'ignore';
       }
 
-      if (ex === 'binance' && msg.data) {
+      if (ex === 'binance') {
+        if (msg.result === null && msg.id != null) return 'ok';
+        if (!msg.data) return 'ignore';
         const d = msg.data;
         const evType = d.e;
         const sym = String(d.s || '').toUpperCase();
@@ -1415,6 +1696,7 @@
     metaInFlight.binance = null;
     metaListeners.okx.clear();
     metaListeners.binance.clear();
+    activeHlRpcClient = null;
     try {
       const ls = getSafeStorage();
       ls?.removeItem?.(`${META_LS_PREFIX}okx`);
@@ -1451,6 +1733,7 @@
     fetchReconcileBars,
     fetchFundingHistory,
     diagnoseConnectivity,
+    setHyperliquidRpcClient,
     LiveFeedClient,
   };
 

@@ -7,6 +7,7 @@
   const openRafs = new WeakMap();
   const returnFocusMap = new WeakMap();
   const gestureResetMap = new WeakMap();
+  const flashStateMap = new WeakMap();
 
   function prefersReduced() {
     try {
@@ -322,21 +323,30 @@
     }
   }
 
-  // ---- 4. 数值跳动方向轻闪（Web Animations API，零强制回流） ----
+  // ---- 4. 数值跳动方向轻闪（Web Animations API，零强制回流 + 节流防动画对象堆积） ----
   function flashNum(el, nextVal, prevVal) {
     if (!el || prefersReduced()) return;
     const a = Number(nextVal);
     const b = Number(prevVal);
     if (!Number.isFinite(a) || !Number.isFinite(b) || a === b) return;
-    const isUp = a > b;
-    if (typeof el.animate === 'function') {
-      try {
-        el.animate([
-          { backgroundColor: isUp ? 'rgba(16, 185, 129, 0.22)' : 'rgba(244, 63, 94, 0.22)' },
-          { backgroundColor: 'transparent' },
-        ], { duration: 280, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' });
-      } catch {}
+    if (typeof el.animate !== 'function') return;
+    const now = performance.now();
+    const prev = flashStateMap.get(el);
+    if (prev && now - prev.ts < 220) return;
+    if (prev?.anim) {
+      try { prev.anim.cancel(); } catch {}
     }
+    const isUp = a > b;
+    try {
+      const anim = el.animate([
+        { backgroundColor: isUp ? 'rgba(16, 185, 129, 0.22)' : 'rgba(244, 63, 94, 0.22)' },
+        { backgroundColor: 'transparent' },
+      ], { duration: 240, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' });
+      const entry = { anim, ts: now };
+      flashStateMap.set(el, entry);
+      anim.onfinish = () => { if (entry.anim === anim) entry.anim = null; };
+      anim.oncancel = () => { if (entry.anim === anim) entry.anim = null; };
+    } catch {}
   }
 
   // ---- 5. 错误轻抖 & 轻量弹跳 ----

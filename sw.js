@@ -1,6 +1,6 @@
 // apps/perpsim-mobile/sw.js
 // 永续模拟 PWA Service Worker：按注册 scope 隔离缓存、原子版本壳升级、绝对放行所有交易所与代理请求
-const BUILD_REV = '20261130-9';
+const BUILD_REV = '20261220-1';
 const CACHE_PREFIX = 'perpsim-shell:';
 const SHELL_ASSETS = [
   './',
@@ -84,40 +84,24 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
     const url = new URL(req.url);
     const isNav = req.mode === 'navigate' || url.pathname.endsWith('.html') || url.pathname.endsWith('/');
 
-    // 在线优先（2.5s 超时回退本地预缓存壳）：兼顾单次刷新即刻拿新版与断网离线可用
+    // 版本隔离壳资源走 Cache-First 秒开（冷启动零 RTT 等待）；新版本由 SW install 原子预缓存 + controllerchange 切换
     event.respondWith((async () => {
       const cache = await caches.open(cacheNameForScope(scopePath));
-      const fetchFresh = () => new Promise((resolve, reject) => {
-        const tm = setTimeout(() => reject(new Error('net timeout')), 2500);
-        // 传入 req.url 而非 navigate Request 对象，避免部分 Safari 版本对 navigate + RequestInit 抛异常
-        fetch(req.url, { cache: 'no-cache' })
-          .then(res => {
-            clearTimeout(tm);
-            if (res && res.ok) {
-              cache.put(req.url, res.clone()).catch(() => {});
-              resolve(res);
-            } else {
-              reject(new Error('bad status'));
-            }
-          })
-          .catch(err => {
-            clearTimeout(tm);
-            reject(err);
-          });
-      });
+      const exactHit = await cache.match(req.url);
+      if (exactHit) return exactHit;
 
       try {
-        return await fetchFresh();
+        const res = await fetch(req.url, { cache: 'no-cache' });
+        if (res && res.ok) {
+          cache.put(req.url, res.clone()).catch(() => {});
+        }
+        return res;
       } catch {
-        const exactHit = await cache.match(req.url);
-        if (exactHit) return exactHit;
-
         if (isNav) {
           const indexUrl = new URL('./index.html', self.registration.scope).href;
           const shellHit = await cache.match(indexUrl);
           if (shellHit) return shellHit;
         }
-
         return fetch(req);
       }
     })());

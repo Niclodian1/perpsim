@@ -56,13 +56,40 @@
     defaultRiskUsd: 50,
     proxyBaseUrl: '',
     maPeriods: '20,60,120',
+    autoPostTag: false, // 平仓后是否自动弹出复盘打标卡（默认关闭，改由 Toast 一键呼出）
   };
+
+  // 平仓后复盘标签组（与练习/复盘模式对齐）
+  const EXIT_TAG_GROUPS = [
+    {
+      id: 'exec',
+      label: '止盈止损',
+      tags: ['严格执行', '提前止损', '提前止盈', '拿不住', '推保本被打', '移损锁利', '恐慌平仓'],
+    },
+    {
+      id: 'hold',
+      label: '持仓波动',
+      tags: ['利润回吐', '大幅回吐', '浮盈转亏', '扛单', '加仓成功', '加仓拖累'],
+    },
+    {
+      id: 'review',
+      label: '机会复盘',
+      tags: ['典型好机会', '值得复盘', '经典错题', '噪音单', '买点完美'],
+    },
+  ];
 
   const BIAS_CFG = {
     l1: 20, l2: 30, rb: -20,
     p1: 0.97, p2: 0.99, pr: 0.02,
     b60Confirm: 30,
     lookback: { '1W': 52, '1D': 365, '4H': 360, '1H': 360, '15m': 360, '5m': 360, '1m': 360 },
+  };
+
+  // 三线止损参数（与练习模式 QuickCore 严格一致：本根极值 / 前波段分型 / 1.5×ATR14）
+  const STOP_CFG = {
+    swingLookback: 20,
+    atrPeriod: 14,
+    atrStopMult: 1.5,
   };
 
   const SUB_DIGITS = '₀₁₂₃₄₅₆₇₈₉';
@@ -86,15 +113,39 @@
     return a > 0 ? a * 1e-6 : 1e-12;
   }
 
+  function formatGrouped(absVal, minFrac, maxFrac) {
+    const fixed = absVal.toFixed(maxFrac);
+    let intPart = fixed;
+    let fracPart = '';
+    if (maxFrac > 0) {
+      const dot = fixed.indexOf('.');
+      if (dot >= 0) {
+        intPart = fixed.slice(0, dot);
+        let end = fixed.length;
+        const minEnd = dot + 1 + minFrac;
+        while (end > minEnd && fixed.charCodeAt(end - 1) === 48) end--;
+        if (end > dot + 1) fracPart = fixed.slice(dot, end);
+      }
+    }
+    const len = intPart.length;
+    if (len <= 3) return fracPart ? intPart + fracPart : intPart;
+    const rem = len % 3 || 3;
+    let out = intPart.slice(0, rem);
+    for (let i = rem; i < len; i += 3) {
+      out += ',' + intPart.slice(i, i + 3);
+    }
+    return fracPart ? out + fracPart : out;
+  }
+
   function formatPrice(n) {
     const x = Number(n);
     if (!Number.isFinite(x)) return '—';
     const sign = x < 0 ? '-' : '';
     const a = Math.abs(x);
     if (a === 0) return '0';
-    if (a >= 1000) return sign + a.toLocaleString('en-US', { maximumFractionDigits: 1 });
-    if (a >= 1) return sign + a.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 3 });
-    if (a >= 0.01) return sign + a.toLocaleString('en-US', { maximumFractionDigits: 4 });
+    if (a >= 1000) return sign + formatGrouped(a, 0, 1);
+    if (a >= 1) return sign + formatGrouped(a, 1, 3);
+    if (a >= 0.01) return sign + formatGrouped(a, 0, 4);
     if (a < 1e-12) return sign + a.toExponential(2);
     const exp = Math.floor(Math.log10(a));
     const lead = -exp - 1;
@@ -110,17 +161,18 @@
   function formatQty(q) {
     const x = Number(q);
     if (!Number.isFinite(x) || x === 0) return '0';
+    const sign = x < 0 ? '-' : '';
     const a = Math.abs(x);
-    if (a >= 1000) return x.toLocaleString('en-US', { maximumFractionDigits: 1 });
-    if (a >= 1) return x.toLocaleString('en-US', { maximumFractionDigits: 4 });
+    if (a >= 1000) return sign + formatGrouped(a, 0, 1);
+    if (a >= 1) return sign + formatGrouped(a, 0, 4);
     return x.toPrecision(4);
   }
 
   function formatUsd(v, signed = false) {
     const x = Number(v);
     if (!Number.isFinite(x)) return '—';
-    const pre = signed && x > 0 ? '+' : '';
-    return `${pre}${x.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}U`;
+    const pre = x < 0 ? '-' : (signed && x > 0 ? '+' : '');
+    return `${pre}${formatGrouped(Math.abs(x), 2, 2)}U`;
   }
 
   function formatR(r) {
@@ -154,17 +206,45 @@
       defaultRiskUsd: r2(num(src.defaultRiskUsd, DEFAULT_CFG.defaultRiskUsd, 1, 1000000)),
       proxyBaseUrl: typeof src.proxyBaseUrl === 'string' ? src.proxyBaseUrl.trim().replace(/\/+$/, '').slice(0, 240) : '',
       maPeriods: typeof src.maPeriods === 'string' && src.maPeriods.trim() ? src.maPeriods.trim().slice(0, 40) : DEFAULT_CFG.maPeriods,
+      autoPostTag: src.autoPostTag === true,
     };
   }
 
   function effectiveFeeSlipBps(cfg, exchange) {
-    const c = normalizeCfg(cfg);
-    if (c.useGlobalFeeSlip) return c.globalFeeSlipBps;
-    return c.feeSlipBps[exchange] ?? c.globalFeeSlipBps;
+    if (!cfg || typeof cfg !== 'object') {
+      return DEFAULT_CFG.feeSlipBps[exchange] ?? DEFAULT_CFG.globalFeeSlipBps;
+    }
+    if (cfg.useGlobalFeeSlip === true) {
+      const g = Number(cfg.globalFeeSlipBps);
+      return Number.isFinite(g) ? r2(clamp(g, 0, 200)) : DEFAULT_CFG.globalFeeSlipBps;
+    }
+    const fs = cfg.feeSlipBps;
+    if (fs && typeof fs === 'object' && fs[exchange] !== undefined) {
+      const n = Number(fs[exchange]);
+      if (Number.isFinite(n)) return r2(clamp(n, 0, 200));
+    }
+    const defEx = DEFAULT_CFG.feeSlipBps[exchange];
+    if (defEx !== undefined) return defEx;
+    const g = Number(cfg.globalFeeSlipBps);
+    return Number.isFinite(g) ? r2(clamp(g, 0, 200)) : DEFAULT_CFG.globalFeeSlipBps;
   }
 
   function effectiveFeeRate(cfg, exchange) {
     return effectiveFeeSlipBps(cfg, exchange) / 10000;
+  }
+
+  function fastMmr(cfg) {
+    if (!cfg || typeof cfg !== 'object') return DEFAULT_CFG.mmr;
+    const n = Number(cfg.mmr);
+    return Number.isFinite(n) ? r4(clamp(n, 0.001, 0.1)) : DEFAULT_CFG.mmr;
+  }
+
+  function fastBeCoverFees(cfg) {
+    return cfg && typeof cfg === 'object' ? cfg.beCoverFees !== false : DEFAULT_CFG.beCoverFees;
+  }
+
+  function fastFundingEnabled(cfg) {
+    return cfg && typeof cfg === 'object' ? cfg.fundingEnabled !== false : DEFAULT_CFG.fundingEnabled;
   }
 
   function normalizeSymbol(exchange, symbol) {
@@ -196,8 +276,32 @@
     return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   }
 
-  function cloneState(st) {
-    return JSON.parse(JSON.stringify(st));
+  // 结构共享轻量浅拷贝：避免每次 Tick/操作把 2000 笔 trades 与 1000 条 fundingLedger 整包 JSON 深拷贝
+  function clonePosShallow(pos, cloneEntries = false) {
+    if (!pos) return pos;
+    return cloneEntries && Array.isArray(pos.entries)
+      ? { ...pos, entries: pos.entries.slice() }
+      : { ...pos };
+  }
+
+  function cloneStateShallow(prevState, opts = {}) {
+    const next = { ...prevState };
+    if (opts.positions) {
+      next.positions = Array.isArray(prevState.positions) ? prevState.positions.slice() : [];
+    }
+    if (opts.equityCurve) {
+      next.equityCurve = Array.isArray(prevState.equityCurve) ? prevState.equityCurve.slice() : [];
+    }
+    if (opts.trades) {
+      next.trades = Array.isArray(prevState.trades) ? prevState.trades.slice() : [];
+    }
+    if (opts.fundingLedger) {
+      next.fundingLedger = Array.isArray(prevState.fundingLedger) ? prevState.fundingLedger.slice() : [];
+    }
+    if (opts.pendingFunding) {
+      next.pendingFunding = Array.isArray(prevState.pendingFunding) ? prevState.pendingFunding.slice() : [];
+    }
+    return next;
   }
 
   function createInitialState(cfgInput = {}, nowMs = Date.now()) {
@@ -280,10 +384,28 @@
   function accountSummary(state, priceMap = {}) {
     const positions = Array.isArray(state?.positions) ? state.positions : [];
     const cash = Number(state?.cashBalance) || 0;
+    const initCap = Number(state?.cfg?.initialCapital) || DEFAULT_CFG.initialCapital;
+    if (!positions.length) {
+      const totalPnl = cash - initCap;
+      const totalPnlPct = initCap > 0 ? (totalPnl / initCap) * 100 : 0;
+      return {
+        initialCapital: r2(initCap),
+        cashBalance: r2(cash),
+        marginUsed: 0,
+        unrealizedPnl: 0,
+        equity: r2(cash),
+        grossNotional: 0,
+        effLeverage: 0,
+        totalPnl: r2(totalPnl),
+        totalPnlPct: r2(totalPnlPct),
+        positionCount: 0,
+      };
+    }
     let marginUsed = 0;
     let unrealizedPnl = 0;
     let grossNotional = 0;
-    for (const p of positions) {
+    for (let i = 0; i < positions.length; i++) {
+      const p = positions[i];
       const k = marketKey(p.exchange, p.symbol);
       const pxObj = priceMap[k];
       const px = Number(pxObj?.markPx || pxObj?.lastPx || pxObj || p.lastPrice || posAvgEntry(p));
@@ -292,7 +414,6 @@
       grossNotional += posNotional(p, px);
     }
     const equity = cash + marginUsed + unrealizedPnl;
-    const initCap = Number(state?.cfg?.initialCapital) || DEFAULT_CFG.initialCapital;
     const totalPnl = equity - initCap;
     const totalPnlPct = initCap > 0 ? (totalPnl / initCap) * 100 : 0;
     const effLeverage = equity > 1e-6 ? grossNotional / equity : (grossNotional > 0 ? Infinity : 0);
@@ -490,16 +611,15 @@
     if (!pos || !Number.isFinite(px) || !(px > 0)) {
       return { avg: 0, bePrice: 0, ok: false, protected: false, canBe: false, ready: false, r: null };
     }
-    const c = normalizeCfg(cfg);
     const avgRaw = posAvgEntry(pos);
     const avg = roundSig(avgRaw, 7);
-    const exitFeeRate = clamp(effectiveFeeRate(c, pos.exchange), 0, 0.2);
+    const exitFeeRate = clamp(effectiveFeeRate(cfg, pos.exchange), 0, 0.2);
     const isLong = pos.side !== '空';
     // 精确解算净盈亏为 0 的真保本价：
     //   多单: (P - avg)*qty - openFeePaid - P*qty*exitFeeRate = 0 => P = (avg + openFeePaid/qty) / (1 - exitFeeRate)
     //   空单: (avg - P)*qty - openFeePaid - P*qty*exitFeeRate = 0 => P = (avg - openFeePaid/qty) / (1 + exitFeeRate)
     let targetRaw = avgRaw;
-    if (c.beCoverFees) {
+    if (fastBeCoverFees(cfg)) {
       const qty = Number(pos.qty);
       const openFeePerUnit = qty > 0 && Number.isFinite(Number(pos.openFeePaid))
         ? Math.max(0, Number(pos.openFeePaid)) / qty
@@ -532,9 +652,7 @@
 
   // ---- 开仓 / 加仓 / 改止盈止损 / 推保本 / 平仓 ----
   function openMarketPosition(prevState, order, cfgOverride) {
-    const state = cloneState(prevState);
-    const cfg = normalizeCfg(cfgOverride || state.cfg);
-    state.cfg = cfg;
+    const cfg = normalizeCfg(cfgOverride || prevState.cfg);
     const exchange = EXCHANGE_IDS.includes(order?.exchange) ? order.exchange : 'hyperliquid';
     const symbol = normalizeSymbol(exchange, order?.symbol);
     const side = order?.side === '空' ? '空' : '多';
@@ -559,12 +677,18 @@
     const notional = qty * price;
     const margin = notional / lev;
     const openFee = notional * feeRate;
-    if (margin + openFee > state.cashBalance + 1e-4) {
-      return { ok: false, error: `可用余额不足（需 ${r2(margin + openFee)}U，当前可用 ${r2(state.cashBalance)}U）`, state: prevState };
+    if (margin + openFee > prevState.cashBalance + 1e-4) {
+      return { ok: false, error: `可用余额不足（需 ${r2(margin + openFee)}U，当前可用 ${r2(prevState.cashBalance)}U）`, state: prevState };
     }
 
+    const state = cloneStateShallow(prevState, { positions: true, equityCurve: true });
+    state.cfg = cfg;
     state.cashBalance = Math.max(0, r6(state.cashBalance - margin - openFee));
     const pid = state.posSeq++;
+    const safeTags = order?.tags && typeof order.tags === 'object' ? {
+      market: Array.isArray(order.tags.market) ? order.tags.market.slice() : [],
+      entry: Array.isArray(order.tags.entry) ? order.tags.entry.slice() : [],
+    } : null;
     const pos = {
       id: pid,
       uid: makeId('pos'),
@@ -596,7 +720,7 @@
       lastMarkPx: Number(order?.markPx) || price,
       logic: String(order?.logic || '').trim().slice(0, 240),
       note: String(order?.note || '').trim().slice(0, 300),
-      tags: order?.tags && typeof order.tags === 'object' ? order.tags : null,
+      tags: safeTags,
       entries: [{
         ts, price: roundSig(price, 7), qty: r8(qty), margin: r6(margin), leverage: lev,
         openFee: r6(openFee), logic: String(order?.logic || '').trim().slice(0, 160), isFloatAdd: false,
@@ -621,20 +745,21 @@
   }
 
   function addToPosition(prevState, posId, opts = {}, cfgOverride) {
-    const state = cloneState(prevState);
-    const cfg = normalizeCfg(cfgOverride || state.cfg);
-    const pos = state.positions.find(p => p.id === posId);
-    if (!pos) return { ok: false, error: '未找到持仓', state: prevState };
+    const idx = prevState?.positions?.findIndex(p => p.id === posId) ?? -1;
+    if (idx < 0) return { ok: false, error: '未找到持仓', state: prevState };
+    const pos0 = prevState.positions[idx];
+    const cfg = cfgOverride || prevState.cfg;
     const price = Number(opts.fillPrice);
     if (!(price > 0)) return { ok: false, error: '加仓价格无效', state: prevState };
     const useFloat = opts.useFloatProfit === true;
-    const lev = clamp(Number(opts.leverage) || pos.leverage, 1, EXCHANGES[pos.exchange]?.maxLevCap || 100);
-    const feeRate = effectiveFeeRate(cfg, pos.exchange);
+    const lev = clamp(Number(opts.leverage) || pos0.leverage, 1, EXCHANGES[pos0.exchange]?.maxLevCap || 100);
+    const feeRate = effectiveFeeRate(cfg, pos0.exchange);
+    const mmr = fastMmr(cfg);
     const ts = Number.isFinite(Number(opts.ts)) ? Number(opts.ts) : Date.now();
 
     let addMargin = Number(opts.addMargin);
     if (useFloat) {
-      const bd = addBudgetForPosition(pos, price);
+      const bd = addBudgetForPosition(pos0, price);
       if (!(bd.avail > 0.01)) return { ok: false, error: '当前无可用浮盈加仓额度', state: prevState };
       addMargin = Number.isFinite(addMargin) && addMargin > 0 ? Math.min(addMargin, bd.avail) : bd.avail;
     }
@@ -645,15 +770,21 @@
     const addFee = addNotional * feeRate;
 
     if (useFloat) {
-      if (addFee > state.cashBalance + 1e-4) {
+      if (addFee > prevState.cashBalance + 1e-4) {
         return { ok: false, error: '可用余额不足以支付本次浮盈加仓手续费', state: prevState };
       }
+    } else if (addMargin + addFee > prevState.cashBalance + 1e-4) {
+      return { ok: false, error: '可用余额不足以覆盖加仓保证金与手续费', state: prevState };
+    }
+
+    const state = cloneStateShallow(prevState, { positions: true, equityCurve: true });
+    const pos = clonePosShallow(pos0, true);
+    state.positions[idx] = pos;
+
+    if (useFloat) {
       state.cashBalance = Math.max(0, r6(state.cashBalance - addFee));
       pos.floatAddMargin = r6((pos.floatAddMargin || 0) + addMargin);
     } else {
-      if (addMargin + addFee > state.cashBalance + 1e-4) {
-        return { ok: false, error: '可用余额不足以覆盖加仓保证金与手续费', state: prevState };
-      }
       state.cashBalance = Math.max(0, r6(state.cashBalance - addMargin - addFee));
       pos.cashMargin = r6((pos.cashMargin || 0) + addMargin);
     }
@@ -663,13 +794,14 @@
     pos.avgEntry = roundSig((posAvgEntry(pos) * oldQty + price * addQty) / newQty, 7);
     pos.qty = r8(newQty);
     pos.openFeePaid = r6((pos.openFeePaid || 0) + addFee);
+    if (!Array.isArray(pos.entries)) pos.entries = [];
     pos.entries.push({
       ts, price: roundSig(price, 7), qty: r8(addQty), margin: r6(addMargin), leverage: lev,
       openFee: r6(addFee), logic: String(opts.logic || (useFloat ? '浮盈加仓' : '手动加仓')).slice(0, 160),
       isFloatAdd: useFloat,
     });
     pos.lastPrice = price;
-    pos.liqPrice = estimateLiqPrice(pos, cfg.mmr, feeRate);
+    pos.liqPrice = estimateLiqPrice(pos, mmr, feeRate);
     touchPosR(pos, price);
     state.updatedAt = ts;
     const eqMap = { ...(opts?.priceMap && typeof opts.priceMap === 'object' ? opts.priceMap : {}), [marketKey(pos.exchange, pos.symbol)]: price };
@@ -678,74 +810,93 @@
   }
 
   function updatePositionLevels(prevState, posId, { stop, tp, curPrice }, cfgOverride) {
-    const state = cloneState(prevState);
-    const pos = state.positions.find(p => p.id === posId);
-    if (!pos) return { ok: false, error: '未找到持仓', state: prevState };
+    const idx = prevState?.positions?.findIndex(p => p.id === posId) ?? -1;
+    if (idx < 0) return { ok: false, error: '未找到持仓', state: prevState };
+    const pos0 = prevState.positions[idx];
     const nextStop = stop === '' || stop === null || stop === undefined ? null : roundSig(Number(stop), 7);
     const nextTp = tp === '' || tp === null || tp === undefined ? null : roundSig(Number(tp), 7);
     if (nextStop !== null && !(nextStop > 0)) return { ok: false, error: '止损价须大于 0', state: prevState };
     if (nextTp !== null && !(nextTp > 0)) return { ok: false, error: '止盈价须大于 0', state: prevState };
-    const err = validateStopTp(pos.side, posAvgEntry(pos), nextStop, nextTp, curPrice ?? pos.lastPrice);
+    const err = validateStopTp(pos0.side, posAvgEntry(pos0), nextStop, nextTp, curPrice ?? pos0.lastPrice);
     if (err) return { ok: false, error: err, state: prevState };
 
+    const state = cloneStateShallow(prevState, { positions: true });
+    const pos = clonePosShallow(pos0);
     pos.stop = nextStop != null ? nextStop : null;
     pos.tp = nextTp != null ? nextTp : null;
     ensureRBasis(pos);
     if (curPrice != null) touchPosR(pos, curPrice);
+    state.positions[idx] = pos;
     state.updatedAt = Date.now();
     return { ok: true, state, position: pos };
   }
 
   function pushPosBreakeven(prevState, posId, curPrice, cfgOverride) {
-    const state = cloneState(prevState);
-    const cfg = normalizeCfg(cfgOverride || state.cfg);
-    const pos = state.positions.find(p => p.id === posId);
-    if (!pos) return { ok: false, reason: 'missing', state: prevState };
-    const st = posBeState(pos, curPrice ?? pos.lastPrice, cfg);
+    const idx = prevState?.positions?.findIndex(p => p.id === posId) ?? -1;
+    if (idx < 0) return { ok: false, reason: 'missing', state: prevState };
+    const pos0 = prevState.positions[idx];
+    const cfg = cfgOverride || prevState.cfg;
+    const st = posBeState(pos0, curPrice ?? pos0.lastPrice, cfg);
     if (st.protected) return { ok: false, reason: 'already_protected', st, state: prevState };
     if (!st.canBe) return { ok: false, reason: 'not_in_profit', st, state: prevState };
+
+    const state = cloneStateShallow(prevState, { positions: true });
+    const pos = clonePosShallow(pos0);
     ensureRBasis(pos);
     pos.stop = st.bePrice;
     touchPosR(pos, curPrice ?? pos.lastPrice);
+    state.positions[idx] = pos;
     state.updatedAt = Date.now();
     return { ok: true, st, state, position: pos };
   }
 
   function pushAllBreakeven(prevState, priceMap = {}, cfgOverride) {
-    let cur = cloneState(prevState);
-    const cfg = normalizeCfg(cfgOverride || cur.cfg);
+    const cfg = cfgOverride || prevState.cfg;
+    const positions0 = Array.isArray(prevState?.positions) ? prevState.positions : [];
     const pushed = [];
-    for (const pos of cur.positions) {
-      const k = marketKey(pos.exchange, pos.symbol);
+    let nextPositions = null;
+    for (let i = 0; i < positions0.length; i++) {
+      const pos0 = positions0[i];
+      const k = marketKey(pos0.exchange, pos0.symbol);
       const pxObj = priceMap[k];
-      const px = Number(pxObj?.lastPx || pxObj?.markPx || pxObj || pos.lastPrice);
-      const st = posBeState(pos, px, cfg);
+      const px = Number(pxObj?.lastPx || pxObj?.markPx || pxObj || pos0.lastPrice);
+      const st = posBeState(pos0, px, cfg);
       if (st.canBe) {
+        if (!nextPositions) nextPositions = positions0.slice();
+        const pos = clonePosShallow(pos0);
         ensureRBasis(pos);
         pos.stop = st.bePrice;
         touchPosR(pos, px);
+        nextPositions[i] = pos;
         pushed.push({ id: pos.id, symbol: pos.symbol, coin: pos.coin, bePrice: st.bePrice });
       }
     }
     if (!pushed.length) return { ok: false, pushed: [], state: prevState };
-    cur.updatedAt = Date.now();
-    return { ok: true, pushed, state: cur };
+    return {
+      ok: true,
+      pushed,
+      state: { ...prevState, positions: nextPositions, updatedAt: Date.now() },
+    };
   }
 
   function closePosition(prevState, posId, opts = {}, cfgOverride) {
-    const state = cloneState(prevState);
-    const cfg = normalizeCfg(cfgOverride || state.cfg);
-    const idx = state.positions.findIndex(p => p.id === posId);
+    const idx = prevState?.positions?.findIndex(p => p.id === posId) ?? -1;
     if (idx < 0) return { ok: false, error: '未找到持仓', state: prevState };
-    const pos = state.positions[idx];
+    const pos0 = prevState.positions[idx];
     const fillPrice = Number(opts.fillPrice);
     if (!(fillPrice > 0)) return { ok: false, error: '平仓价格无效', state: prevState };
+
+    const cfg = cfgOverride || prevState.cfg;
     const ratio = clamp(Number(opts.ratio ?? 1), 0.01, 1);
     const isFull = ratio >= 0.9999;
     const effRatio = isFull ? 1 : ratio;
     const ts = Number.isFinite(Number(opts.ts)) ? Number(opts.ts) : Date.now();
     const isLiq = opts.isLiquidation === true;
-    const feeRate = effectiveFeeRate(cfg, pos.exchange);
+    const feeRate = effectiveFeeRate(cfg, pos0.exchange);
+    const mmr = fastMmr(cfg);
+
+    const state = cloneStateShallow(prevState, { positions: true, equityCurve: true });
+    const pos = clonePosShallow(pos0);
 
     const closeQty = isFull ? pos.qty : pos.qty * effRatio;
     const closedMargin = isFull ? pos.cashMargin : pos.cashMargin * effRatio;
@@ -810,11 +961,15 @@
       tags: pos.tags || null,
       exitReason: String(opts.reason || (isLiq ? '逐仓强平' : '手动平仓')).slice(0, 48),
       exitLogic: String(opts.exitLogic || '').trim().slice(0, 200),
+      exitTags: sanitizeExitTags(opts.exitTags),
+      reviewNote: String(opts.reviewNote || '').trim().slice(0, 300),
       reconciledOffline: opts.reconciledOffline === true,
     };
 
-    state.trades.unshift(trade);
-    if (state.trades.length > 2000) state.trades.length = 2000;
+    const prevTrades = Array.isArray(prevState.trades) ? prevState.trades : [];
+    state.trades = prevTrades.length >= 2000
+      ? [trade, ...prevTrades.slice(0, 1999)]
+      : [trade, ...prevTrades];
 
     if (isFull) {
       state.positions.splice(idx, 1);
@@ -824,15 +979,16 @@
       pos.openFeePaid = r6(pos.openFeePaid - closedOpenFee);
       pos.fundingPnl = r6(pos.fundingPnl - closedFunding);
       pos.floatAddMargin = r6((pos.floatAddMargin || 0) - closedFloatAdd);
-      pos.liqPrice = estimateLiqPrice(pos, cfg.mmr, feeRate);
+      pos.liqPrice = estimateLiqPrice(pos, mmr, feeRate);
+      state.positions[idx] = pos;
     }
 
     // 若平仓前跨越了资金费率结算点且尚未补算，记录待补算项（防止实时平仓永久丢失资金费）
-    if (cfg.fundingEnabled && opts.enqueuePendingFunding !== false && !opts.reconciledOffline) {
+    if (fastFundingEnabled(cfg) && opts.enqueuePendingFunding !== false && !opts.reconciledOffline) {
       const lastF = pos.lastFundedTs || pos.openedAt || 0;
       if (hasUnsettledFundingBoundary(pos.exchange, lastF, ts)) {
-        if (!Array.isArray(state.pendingFunding)) state.pendingFunding = [];
-        state.pendingFunding.push({
+        const nextPending = Array.isArray(prevState.pendingFunding) ? prevState.pendingFunding.slice() : [];
+        nextPending.push({
           id: makeId('pfnd'),
           tradeId: trade.id,
           pid: pos.id,
@@ -845,7 +1001,8 @@
           closedAt: ts,
           fallbackPx: roundSig(fillPrice, 7),
         });
-        if (state.pendingFunding.length > 200) state.pendingFunding.shift();
+        if (nextPending.length > 200) nextPending.shift();
+        state.pendingFunding = nextPending;
       }
     }
 
@@ -853,6 +1010,73 @@
     const eqMap = { ...(opts?.priceMap && typeof opts.priceMap === 'object' ? opts.priceMap : {}), [marketKey(pos.exchange, pos.symbol)]: fillPrice };
     appendEquityPoint(state, eqMap, ts);
     return { ok: true, state, trade };
+  }
+
+  function sanitizeExitTags(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+      const s = String(item ?? '').trim().slice(0, 32);
+      if (!s || FORBIDDEN_KEYS.has(s) || seen.has(s)) continue;
+      seen.add(s);
+      out.push(s);
+      if (out.length >= 16) break;
+    }
+    return out;
+  }
+
+  function updateTradeReview(prevState, tradeId, opts = {}) {
+    if (!prevState || typeof prevState !== 'object' || !Array.isArray(prevState.trades)) {
+      return { ok: false, error: '账本状态无效' };
+    }
+    const id = String(tradeId || '');
+    const idx = prevState.trades.findIndex(t => t && t.id === id);
+    if (idx < 0) return { ok: false, error: '未找到该笔成交记录' };
+    const prev = prevState.trades[idx];
+    const nextTrade = {
+      ...prev,
+      exitTags: opts.exitTags !== undefined ? sanitizeExitTags(opts.exitTags) : sanitizeExitTags(prev.exitTags),
+      reviewNote: opts.reviewNote !== undefined
+        ? String(opts.reviewNote ?? '').trim().slice(0, 300)
+        : String(prev.reviewNote || '').trim().slice(0, 300),
+    };
+    const nextTrades = prevState.trades.slice();
+    nextTrades[idx] = nextTrade;
+    const state = {
+      ...prevState,
+      trades: nextTrades,
+      updatedAt: Number.isFinite(Number(opts.ts)) ? Number(opts.ts) : Date.now(),
+    };
+    return { ok: true, state, trade: nextTrade };
+  }
+
+  function suggestExitTags(trade) {
+    if (!trade || typeof trade !== 'object') return [];
+    const out = [];
+    const add = t => { if (t && !out.includes(t)) out.push(t); };
+    const reason = String(trade.exitReason || '');
+    const r = trade.rMult != null && Number.isFinite(Number(trade.rMult)) ? Number(trade.rMult) : null;
+    const maxR = trade.maxR != null && Number.isFinite(Number(trade.maxR)) ? Number(trade.maxR) : null;
+    const net = Number(trade.netPnl) || 0;
+    const adds = Number(trade.adds) || 0;
+
+    const hitBe = reason.includes('保本');
+    if (hitBe) add('推保本被打');
+    if (maxR != null && maxR >= 1.5 && r != null && (maxR - r) >= 0.8) {
+      add(maxR - r >= 2.0 ? '大幅回吐' : '利润回吐');
+      if (r <= -0.05) add('浮盈转亏');
+    }
+    if (!hitBe && (reason.includes('止盈') || reason.includes('止损')) && (r == null || r >= -1.15)) {
+      add('严格执行');
+    }
+    if (r != null && r <= -1.5) add('扛单');
+    if (adds > 0) {
+      if (net > 0) add('加仓成功');
+      else if (net < 0) add('加仓拖累');
+    }
+    if (r != null && r >= 2.0) add('典型好机会');
+    return out;
   }
 
   function hasUnsettledFundingBoundary(exchange, fromMs, toMs) {
@@ -871,10 +1095,9 @@
     }
     const eq = accountSummary(state, priceMap).equity;
     const last = state.equityCurve[state.equityCurve.length - 1];
-    // 永远保留第 0 个初始本金锚点，仅在已有 >=2 个点时合并 60s 内的短时点位
+    // 永远保留第 0 个初始本金锚点，仅在已有 >=2 个点时合并 60s 内的短时点位（不可变替换末点）
     if (state.equityCurve.length > 1 && last && Math.abs(ts - last.ts) < 60_000) {
-      last.equity = eq;
-      last.ts = ts;
+      state.equityCurve[state.equityCurve.length - 1] = { ts, equity: eq };
     } else {
       state.equityCurve.push({ ts, equity: eq });
       if (state.equityCurve.length > 500) {
@@ -946,9 +1169,8 @@
   function reconcilePendingFundingOnEvents(prevState, pendingId, rawFunding = [], cfgOverride) {
     const idx = prevState?.pendingFunding?.findIndex(x => x.id === pendingId) ?? -1;
     if (idx < 0) return { state: prevState, fundingCount: 0, fundingNetU: 0 };
-    const cfg = normalizeCfg(cfgOverride || prevState.cfg);
-    const state = cloneState(prevState);
-    const item = state.pendingFunding[idx];
+    const cfg = cfgOverride || prevState.cfg;
+    const item = prevState.pendingFunding[idx];
     const events = (Array.isArray(rawFunding) ? rawFunding : [])
       .map(f => ({
         timeMs: Number(f.timeMs ?? f.time),
@@ -958,9 +1180,16 @@
       .filter(f => Number.isFinite(f.timeMs) && Number.isFinite(f.rate) && f.timeMs > item.fromMs && f.timeMs <= item.closedAt)
       .sort((a, b) => a.timeMs - b.timeMs);
 
+    const hasEvents = fastFundingEnabled(cfg) && events.length > 0;
+    const state = cloneStateShallow(prevState, {
+      pendingFunding: true,
+      fundingLedger: hasEvents,
+      equityCurve: hasEvents,
+    });
+
     let fundingCount = 0;
     let fundingNetU = 0;
-    if (cfg.fundingEnabled && events.length) {
+    if (hasEvents) {
       const dir = item.side === '空' ? -1 : 1;
       for (const ev of events) {
         const px = ev.markPx || item.fallbackPx;
@@ -991,11 +1220,15 @@
         });
         if (state.fundingLedger.length > 1000) state.fundingLedger.length = 1000;
       }
-      const tr = state.trades.find(t => t.id === item.tradeId);
-      if (tr) {
+      const trIdx = Array.isArray(prevState.trades) ? prevState.trades.findIndex(t => t.id === item.tradeId) : -1;
+      if (trIdx >= 0) {
+        const nextTrades = prevState.trades.slice();
+        const tr = { ...nextTrades[trIdx] };
         tr.fundingPnl = r4((Number(tr.fundingPnl) || 0) + fundingNetU);
         tr.netPnl = r2((Number(tr.netPnl) || 0) + fundingNetU);
         if (tr.margin > 0) tr.netPnlPctMargin = r2((tr.netPnl / tr.margin) * 100);
+        nextTrades[trIdx] = tr;
+        state.trades = nextTrades;
       }
       state.updatedAt = Date.now();
       appendEquityPoint(state, {}, state.updatedAt);
@@ -1004,25 +1237,34 @@
     return { state, fundingCount, fundingNetU: r4(fundingNetU) };
   }
 
-  // ---- 前台实时 Tick 撮合（显式标记价防插针强平，最新价触发止损/止盈；绝不推进历史覆盖游标） ----
+  // ---- 前台实时 Tick 撮合（显式标记价防插针强平，最新价触发止损/止盈；结构共享零全量深拷贝） ----
   function evaluateLiveTick(prevState, posId, tick, cfgOverride) {
-    const pos0 = prevState?.positions?.find(p => p.id === posId);
-    if (!pos0) return { state: prevState, triggered: null };
+    const positions0 = prevState?.positions;
+    if (!Array.isArray(positions0) || !positions0.length) return { state: prevState, triggered: null };
+    let idx = -1;
+    for (let i = 0; i < positions0.length; i++) {
+      if (positions0[i].id === posId) { idx = i; break; }
+    }
+    if (idx < 0) return { state: prevState, triggered: null };
+    const pos0 = positions0[idx];
     const lastPx = Number(tick?.lastPx);
-    const hasMark = Number(tick?.markPx) > 0;
-    const markPx = hasMark ? Number(tick.markPx) : null;
+    const hasLast = lastPx > 0;
+    const rawMark = Number(tick?.markPx);
+    const hasMark = rawMark > 0;
+    const markPx = hasMark ? rawMark : null;
     const ts = Number.isFinite(Number(tick?.ts)) ? Number(tick.ts) : Date.now();
-    if (!(lastPx > 0) && !hasMark) return { state: prevState, triggered: null };
+    if (!hasLast && !hasMark) return { state: prevState, triggered: null };
 
-    const cfg = normalizeCfg(cfgOverride || prevState.cfg);
+    const cfg = cfgOverride || prevState.cfg;
     const feeRate = effectiveFeeRate(cfg, pos0.exchange);
-    const liqPx = estimateLiqPrice(pos0, cfg.mmr, feeRate);
+    const mmr = fastMmr(cfg);
+    const liqPx = estimateLiqPrice(pos0, mmr, feeRate);
     const isLong = pos0.side !== '空';
 
     // 仅在收到真实标记价时判断强平，绝不用成交价替代标记价防止单针误杀
     const hitLiq = hasMark && liqPx != null && (isLong ? markPx <= liqPx : markPx >= liqPx);
-    const hitStop = lastPx > 0 && pos0.stop != null && (isLong ? lastPx <= pos0.stop : lastPx >= pos0.stop);
-    const hitTp = lastPx > 0 && pos0.tp != null && (isLong ? lastPx >= pos0.tp : lastPx <= pos0.tp);
+    const hitStop = hasLast && pos0.stop != null && (isLong ? lastPx <= pos0.stop : lastPx >= pos0.stop);
+    const hitTp = hasLast && pos0.tp != null && (isLong ? lastPx >= pos0.tp : lastPx <= pos0.tp);
 
     if (hitLiq) {
       const res = closePosition(prevState, posId, { fillPrice: liqPx, ratio: 1, ts, reason: '逐仓强平', isLiquidation: true }, cfg);
@@ -1043,15 +1285,61 @@
       return { state: res.state, triggered: res.trade ? { kind: 'tp', trade: res.trade } : null };
     }
 
-    const state = cloneState(prevState);
-    const pos = state.positions.find(p => p.id === posId);
-    if (lastPx > 0) pos.lastPrice = lastPx;
-    if (hasMark) pos.lastMarkPx = markPx;
-    // 只推进实时 tick 时间戳，绝不覆写历史 K 线覆盖游标 reconciledThroughTs
-    pos.lastTickTs = Math.max(pos.lastTickTs || 0, ts);
-    pos.liqPrice = liqPx;
-    if (lastPx > 0) touchPosR(pos, lastPx);
-    return { state, triggered: null };
+    // 非触发热路径：只计算变更字段并浅替换当前单个持仓对象，绝不克隆 trades / fundingLedger / equityCurve
+    const nextLastPx = hasLast ? lastPx : pos0.lastPrice;
+    const nextMarkPx = hasMark ? markPx : pos0.lastMarkPx;
+    const nextTickTs = Math.max(pos0.lastTickTs || 0, ts);
+    let rEntry = pos0.rEntry;
+    let rStop = pos0.rStop;
+    let nextCurR = pos0.curR;
+    let nextMaxR = pos0.maxR;
+    if (hasLast) {
+      if (rStop == null && pos0.stop != null) {
+        const entry = pos0.entries?.[0]?.price ?? posAvgEntry(pos0);
+        const dir = isLong ? 1 : -1;
+        if (dir * (entry - pos0.stop) > 0) {
+          rEntry = entry;
+          rStop = pos0.stop;
+        }
+      }
+      if (rEntry != null && rStop != null) {
+        const dir = isLong ? 1 : -1;
+        const risk = dir * (rEntry - rStop);
+        if (risk > 0) {
+          const nowR = dir * (lastPx - rEntry) / risk;
+          nextCurR = r2(nowR);
+          nextMaxR = nextMaxR == null ? nextCurR : r2(Math.max(nextMaxR, nowR));
+        }
+      }
+    }
+
+    if (
+      nextLastPx === pos0.lastPrice
+      && nextMarkPx === pos0.lastMarkPx
+      && nextTickTs === pos0.lastTickTs
+      && liqPx === pos0.liqPrice
+      && rEntry === pos0.rEntry
+      && rStop === pos0.rStop
+      && nextCurR === pos0.curR
+      && nextMaxR === pos0.maxR
+    ) {
+      return { state: prevState, triggered: null };
+    }
+
+    const nextPos = {
+      ...pos0,
+      lastPrice: nextLastPx,
+      lastMarkPx: nextMarkPx,
+      lastTickTs: nextTickTs,
+      liqPrice: liqPx,
+      rEntry,
+      rStop,
+      curR: nextCurR,
+      maxR: nextMaxR,
+    };
+    const nextPositions = positions0.slice();
+    nextPositions[idx] = nextPos;
+    return { state: { ...prevState, positions: nextPositions }, triggered: null };
   }
 
   // ---- 离屏 1m/5m/15m K 线 & 历史资金费率回放补算 ----
@@ -1079,8 +1367,8 @@
   }
 
   function reconcilePositionOnBars(prevState, posId, rawBars = [], rawFunding = [], cfgOverride, opts = {}) {
-    const pos0 = prevState?.positions?.find(p => p.id === posId);
-    if (!pos0) {
+    const posIdx = prevState?.positions?.findIndex(p => p.id === posId) ?? -1;
+    if (posIdx < 0) {
       return {
         state: prevState, closedTrade: null, fundingCount: 0, fundingNetU: 0,
         processedBars: 0, incompleteCoverage: false, gapRange: null,
@@ -1114,8 +1402,10 @@
       .filter(f => Number.isFinite(f.timeMs) && Number.isFinite(f.rate))
       .sort((a, b) => a.timeMs - b.timeMs);
 
-    let state = cloneState(prevState);
-    let pos = state.positions.find(p => p.id === posId);
+    const state = cloneStateShallow(prevState, { positions: true });
+    const pos = clonePosShallow(prevState.positions[posIdx]);
+    state.positions[posIdx] = pos;
+    let fundingLedgerCloned = false;
     const openedAt = pos.openedAt || 0;
     const coverageCursor = Math.max(openedAt, pos.reconciledThroughTs ?? pos.lastSyncedTs ?? openedAt);
     const isLong = pos.side !== '空';
@@ -1136,6 +1426,10 @@
     const settleFundingUpTo = (limitMs, fallbackPx) => {
       while (fundIdx < fundEvents.length && fundEvents[fundIdx].timeMs <= limitMs) {
         const ev = fundEvents[fundIdx++];
+        if (!fundingLedgerCloned) {
+          state.fundingLedger = Array.isArray(prevState.fundingLedger) ? prevState.fundingLedger.slice() : [];
+          fundingLedgerCloned = true;
+        }
         const usePx = ev.markPx || fallbackPx;
         const row = applyFundingEventInPlace(state, pos, { timeMs: ev.timeMs, rate: ev.rate, markPx: usePx }, cfg);
         if (row) {
@@ -1329,54 +1623,262 @@
     return out;
   }
 
+  function computeMacdWithState(closes) {
+    const n = closes ? closes.length : 0;
+    const diff = new Array(n);
+    const dea = new Array(n);
+    const hist = new Array(n);
+    if (!n) return { diff, dea, hist, prevEma12: null, prevEma26: null, prevDea: null };
+    const k12 = 2 / 13;
+    const k26 = 2 / 27;
+    const k9 = 2 / 10;
+    const om12 = 1 - k12;
+    const om26 = 1 - k26;
+    const om9 = 1 - k9;
+    let e12 = closes[0];
+    let e26 = closes[0];
+    let d = 0;
+    let de = 0;
+    let prevEma12 = null;
+    let prevEma26 = null;
+    let prevDea = null;
+    for (let i = 0; i < n; i++) {
+      if (i === n - 1 && n > 1) {
+        prevEma12 = e12;
+        prevEma26 = e26;
+        prevDea = de;
+      }
+      const v = closes[i];
+      if (i > 0) {
+        e12 = v * k12 + e12 * om12;
+        e26 = v * k26 + e26 * om26;
+      }
+      d = e12 - e26;
+      de = i === 0 ? d : d * k9 + de * om9;
+      diff[i] = d;
+      dea[i] = de;
+      hist[i] = d - de;
+    }
+    return { diff, dea, hist, prevEma12, prevEma26, prevDea };
+  }
+
   function computeMacd(closes) {
-    const ema = (vals, p) => {
-      const k = 2 / (p + 1);
-      let e = null;
-      return vals.map(v => { e = e == null ? v : v * k + e * (1 - k); return e; });
-    };
-    const e12 = ema(closes, 12), e26 = ema(closes, 26);
-    const diff = e12.map((x, i) => x - e26[i]);
-    const dea = ema(diff, 9);
-    const hist = diff.map((x, i) => x - dea[i]);
-    return { diff, dea, hist };
+    const res = computeMacdWithState(closes);
+    return { diff: res.diff, dea: res.dea, hist: res.hist };
+  }
+
+  function stepMacdPoint(prevState, closePx) {
+    if (!prevState || prevState.prevEma12 == null) {
+      return { ema12: closePx, ema26: closePx, diff: 0, dea: 0, hist: 0 };
+    }
+    const k12 = 2 / 13;
+    const k26 = 2 / 27;
+    const k9 = 2 / 10;
+    const ema12 = closePx * k12 + prevState.prevEma12 * (1 - k12);
+    const ema26 = closePx * k26 + prevState.prevEma26 * (1 - k26);
+    const diff = ema12 - ema26;
+    const dea = diff * k9 + prevState.prevDea * (1 - k9);
+    return { ema12, ema26, diff, dea, hist: diff - dea };
   }
 
   function autoDetectMarketTags(candles) {
     if (!Array.isArray(candles) || candles.length < 125) return { ma120dir: null, pricepos: null };
-    const closes = candles.map(c => Array.isArray(c) ? Number(c[4]) : Number(c.close));
-    const m120 = sma(closes, 120);
-    const n = closes.length;
-    const cur = m120[n - 1];
-    const prev5 = m120[n - 6];
+    const n = candles.length;
+    const getClose = i => {
+      const c = candles[i];
+      return Array.isArray(c) ? Number(c[4]) : Number(c.close);
+    };
+    let sCur = 0;
+    for (let i = n - 120; i < n; i++) sCur += getClose(i);
+    let sPrev = 0;
+    for (let i = n - 125; i < n - 5; i++) sPrev += getClose(i);
+    const cur = sCur / 120;
+    const prev5 = sPrev / 120;
     if (!Number.isFinite(cur) || !Number.isFinite(prev5) || !(cur > 0)) return { ma120dir: null, pricepos: null };
     const slopePct = ((cur - prev5) / prev5) * 100;
     const ma120dir = slopePct > 0.25 ? 'MA120向上' : (slopePct < -0.25 ? 'MA120向下' : 'MA120走平');
-    const pricepos = closes[n - 1] >= cur ? '价格在MA120以上' : '价格在MA120以下';
+    const pricepos = getClose(n - 1) >= cur ? '价格在MA120以上' : '价格在MA120以下';
     return { ma120dir, pricepos };
+  }
+
+  // ---- 三线止损（与练习模式 QuickCore 严格一致：本根极值 / 前波段分型 / 1.5×ATR14） ----
+  function barHigh(c) { return Array.isArray(c) ? Number(c[2]) : Number(c?.high); }
+  function barLow(c) { return Array.isArray(c) ? Number(c[3]) : Number(c?.low); }
+  function barClose(c) { return Array.isArray(c) ? Number(c[4]) : Number(c?.close); }
+
+  function atr14(candles) {
+    const p = STOP_CFG.atrPeriod;
+    if (!Array.isArray(candles) || candles.length < p + 1) return null;
+    let sum = 0;
+    for (let k = candles.length - p; k < candles.length; k++) {
+      const h = barHigh(candles[k]);
+      const l = barLow(candles[k]);
+      const pc = barClose(candles[k - 1]);
+      if (!Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(pc)) return null;
+      sum += Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+    }
+    const val = sum / p;
+    return Number.isFinite(val) && val > 0 ? val : null;
+  }
+
+  function calcStopTier(candles, side = '多', method = 'bar', entryPx = null) {
+    if (!Array.isArray(candles) || !candles.length) return null;
+    const n = candles.length;
+    const last = candles[n - 1];
+    const isLong = side !== '空';
+    const rawEntry = Number(entryPx);
+    const entry = Number.isFinite(rawEntry) && rawEntry > 0 ? rawEntry : barClose(last);
+    if (!Number.isFinite(entry) || !(entry > 0)) return null;
+
+    let v = null;
+    if (method === 'bar') {
+      v = isLong ? barLow(last) : barHigh(last);
+    } else if (method === 'atr') {
+      const a = atr14(candles);
+      v = a ? (isLong ? entry - STOP_CFG.atrStopMult * a : entry + STOP_CFG.atrStopMult * a) : null;
+    } else if (method === 'swing') {
+      // 最近一个已确认的 5 根分型极值（左右各 2 根），不含当前根；找不到时退回近 swingLookback 区间极值
+      const from = Math.max(2, n - 1 - STOP_CFG.swingLookback);
+      for (let k = n - 3; k >= from; k--) {
+        const x = candles[k];
+        const l1 = candles[k - 1], l2 = candles[k - 2];
+        const r1 = candles[k + 1], r2 = candles[k + 2];
+        if (!r2) continue;
+        const px = isLong ? barLow(x) : barHigh(x);
+        if (!Number.isFinite(px) || !(px > 0)) continue;
+        const ok = isLong
+          ? (barLow(l1) > px && barLow(l2) > px && barLow(r1) > px && barLow(r2) > px)
+          : (barHigh(l1) < px && barHigh(l2) < px && barHigh(r1) < px && barHigh(r2) < px);
+        if (ok && (isLong ? px < entry : px > entry)) {
+          v = px;
+          break;
+        }
+      }
+      if (v == null) {
+        const start = Math.max(0, n - 1 - STOP_CFG.swingLookback);
+        let ext = isLong ? Infinity : -Infinity;
+        for (let k = start; k < n; k++) {
+          const p = isLong ? barLow(candles[k]) : barHigh(candles[k]);
+          if (!Number.isFinite(p) || !(p > 0)) continue;
+          if (isLong ? p < ext : p > ext) ext = p;
+        }
+        if (Number.isFinite(ext) && ext > 0) v = ext;
+      }
+    }
+
+    if (!Number.isFinite(v) || !(v > 0)) return null;
+    if (!(isLong ? v < entry : v > entry)) return null;
+    const rounded = roundSig(v, 7);
+    const entrySig = roundSig(entry, 7);
+    if (!(rounded > 0) || !(isLong ? (rounded < entry && rounded < entrySig) : (rounded > entry && rounded > entrySig))) {
+      return null;
+    }
+    return rounded;
+  }
+
+  function calcStopTiers(candles, side = '多', entryPx = null) {
+    return {
+      bar: calcStopTier(candles, side, 'bar', entryPx),
+      swing: calcStopTier(candles, side, 'swing', entryPx),
+      atr: calcStopTier(candles, side, 'atr', entryPx),
+    };
+  }
+
+  // 构建历史乖离缓存（仅在 K 线数或前一根收盘价变化时构建一次，实时 Tick O(log N) 零分配查询）
+  function createBiasCache(candles, tf = '1D') {
+    if (!Array.isArray(candles) || candles.length < 60) return null;
+    const n = candles.length;
+    const getClose = i => {
+      const c = candles[i];
+      return Array.isArray(c) ? Number(c[4]) : Number(c.close);
+    };
+    let sum19 = 0;
+    let sum59 = 0;
+    for (let i = n - 60; i < n - 1; i++) {
+      const v = getClose(i);
+      sum59 += v;
+      if (i >= n - 20) sum19 += v;
+    }
+    const lb = Math.min(n, BIAS_CFG.lookback[tf] || 360);
+    const start = n - lb;
+    const histCount = Math.max(0, (n - 1) - (start + 19));
+    const histB20 = new Float64Array(histCount);
+    let sum = 0;
+    let outIdx = 0;
+    for (let i = start; i < n - 1; i++) {
+      const ci = getClose(i);
+      sum += ci;
+      if (i - 20 >= start) sum -= getClose(i - 20);
+      if (i - start >= 19) {
+        histB20[outIdx++] = (ci / (sum / 20) - 1) * 100;
+      }
+    }
+    histB20.sort();
+    const prevBar = candles[n - 2];
+    const prevTime = Array.isArray(prevBar) ? Number(prevBar[0]) : Number(prevBar?.time);
+    return {
+      n,
+      tf,
+      prevTime,
+      prevClose: getClose(n - 2),
+      sum19,
+      sum59,
+      histB20,
+      totalCnt: histCount + 1,
+    };
+  }
+
+  function evalBiasFromCache(cache, liveClose) {
+    if (!cache || !(liveClose > 0)) return null;
+    const ma20 = (cache.sum19 + liveClose) / 20;
+    const ma60 = (cache.sum59 + liveClose) / 60;
+    const b20 = (liveClose / ma20 - 1) * 100;
+    const b60 = (liveClose / ma60 - 1) * 100;
+    // 二分统计 histB20 中 <= b20 的数量，再加上当前根本身 (+1)
+    const arr = cache.histB20;
+    let lo = 0;
+    let hi = arr.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (arr[mid] <= b20) lo = mid + 1;
+      else hi = mid;
+    }
+    const p20 = cache.totalCnt > 0 ? (lo + 1) / cache.totalCnt : null;
+    const c = BIAS_CFG;
+    let level = 'normal';
+    if (b20 >= c.l2 || (p20 != null && p20 >= c.p2)) level = 'l2';
+    else if (b20 >= c.l1 || (p20 != null && p20 >= c.p1)) level = 'l1';
+    else if (b20 <= c.rb || (p20 != null && p20 <= c.pr)) level = 'panic';
+    return { close: liveClose, ma20, ma60, b20: r2(b20), b60: r2(b60), p20, level };
   }
 
   function computeBiasSnapshot(candles, tf = '1D') {
     if (!Array.isArray(candles) || candles.length < 60) return null;
-    const closes = candles.map(c => Array.isArray(c) ? Number(c[4]) : Number(c.close));
-    const n = closes.length;
+    const n = candles.length;
+    const getClose = i => {
+      const c = candles[i];
+      return Array.isArray(c) ? Number(c[4]) : Number(c.close);
+    };
     let s20 = 0, s60 = 0;
     for (let i = n - 60; i < n; i++) {
-      s60 += closes[i];
-      if (i >= n - 20) s20 += closes[i];
+      const v = getClose(i);
+      s60 += v;
+      if (i >= n - 20) s20 += v;
     }
     const ma20 = s20 / 20, ma60 = s60 / 60;
-    const last = closes[n - 1];
+    const last = getClose(n - 1);
     const b20 = (last / ma20 - 1) * 100;
     const b60 = (last / ma60 - 1) * 100;
     const lb = Math.min(n, BIAS_CFG.lookback[tf] || 360);
+    const start = n - lb;
     let sum = 0, cnt = 0, le = 0;
-    for (let i = n - lb; i < n; i++) {
-      sum += closes[i];
-      if (i - 20 >= n - lb) sum -= closes[i - 20];
-      if (i - (n - lb) >= 19) {
+    for (let i = start; i < n; i++) {
+      const ci = getClose(i);
+      sum += ci;
+      if (i - 20 >= start) sum -= getClose(i - 20);
+      if (i - start >= 19) {
         cnt++;
-        if ((closes[i] / (sum / 20) - 1) * 100 <= b20) le++;
+        if (i === n - 1 || (ci / (sum / 20) - 1) * 100 <= b20) le++;
       }
     }
     const p20 = cnt ? le / cnt : null;
@@ -1414,6 +1916,7 @@
     const byExchange = Object.create(null);
     const bySymbol = Object.create(null);
     const byLogic = Object.create(null);
+    const byExitTag = Object.create(null);
 
     const accGroup = (map, key, tr) => {
       if (!key || FORBIDDEN_KEYS.has(key)) return;
@@ -1449,6 +1952,13 @@
         tags.push('未记录逻辑');
       }
       for (const tg of new Set(tags)) accGroup(byLogic, tg, tr);
+
+      // 平仓复盘执行标签归因
+      if (Array.isArray(tr.exitTags) && tr.exitTags.length) {
+        for (const et of new Set(tr.exitTags.map(x => String(x).trim()).filter(Boolean))) {
+          accGroup(byExitTag, et, tr);
+        }
+      }
     }
 
     const sortGroups = map => Object.values(map)
@@ -1479,6 +1989,7 @@
       byExchange: sortGroups(byExchange),
       bySymbol: sortGroups(bySymbol),
       byLogic: sortGroups(byLogic),
+      byExitTag: sortGroups(byExitTag),
     };
   }
 
@@ -1492,12 +2003,16 @@
       'id', 'exchange', 'symbol', 'side', 'leverage', 'qty', 'ratio', 'avgEntry', 'exitPrice',
       'margin', 'grossPnl', 'openFee', 'closeFee', 'totalFee', 'fundingPnl', 'netPnl', 'netPnlPctMargin',
       'rMult', 'maxR', 'openedAt', 'closedAt', 'holdMin', 'adds', 'logic', 'note', 'exitReason', 'exitLogic',
+      'exitTags', 'reviewNote',
     ];
     const header = cols.join(',');
     const rows = (Array.isArray(trades) ? trades : []).map(tr => cols.map(k => {
       if (k === 'openedAt' || k === 'closedAt') {
         const ms = Number(tr[k]);
         return csvCell(Number.isFinite(ms) ? new Date(ms).toISOString() : '');
+      }
+      if (k === 'exitTags') {
+        return csvCell(Array.isArray(tr.exitTags) ? tr.exitTags.join('|') : '');
       }
       return csvCell(tr[k]);
     }).join(','));
@@ -1621,6 +2136,8 @@
           } : null,
           exitReason: String(tr.exitReason || '手动平仓').slice(0, 48),
           exitLogic: String(tr.exitLogic || '').slice(0, 200),
+          exitTags: sanitizeExitTags(tr.exitTags),
+          reviewNote: String(tr.reviewNote || '').trim().slice(0, 300),
           reconciledOffline: tr.reconciledOffline === true,
         });
       }
@@ -1707,7 +2224,9 @@
     EXCHANGE_IDS,
     DEFAULT_WATCHLIST,
     DEFAULT_CFG,
+    EXIT_TAG_GROUPS,
     BIAS_CFG,
+    STOP_CFG,
     normalizeCfg,
     effectiveFeeSlipBps,
     effectiveFeeRate,
@@ -1716,6 +2235,7 @@
     displayCoin,
     roundSig,
     calcPriceEps,
+    formatGrouped,
     formatPrice,
     formatQty,
     formatUsd,
@@ -1741,13 +2261,23 @@
     pushPosBreakeven,
     pushAllBreakeven,
     closePosition,
+    sanitizeExitTags,
+    updateTradeReview,
+    suggestExitTags,
     hasUnsettledFundingBoundary,
     reconcilePendingFundingOnEvents,
     evaluateLiveTick,
     reconcilePositionOnBars,
     sma,
     computeMacd,
+    computeMacdWithState,
+    stepMacdPoint,
     autoDetectMarketTags,
+    atr14,
+    calcStopTier,
+    calcStopTiers,
+    createBiasCache,
+    evalBiasFromCache,
     computeBiasSnapshot,
     computeMaxDrawdownPct,
     computePerformanceStats,
